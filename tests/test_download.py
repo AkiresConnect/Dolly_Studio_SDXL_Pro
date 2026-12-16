@@ -48,6 +48,49 @@ class Downloads(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.url = "http://127.0.0.1:" + str(self.server.server_port)
 
+    def test_queue(self):
+        from studio_download import DownloadQueue
+        q = DownloadQueue()
+        gate = threading.Event()
+        self.assertTrue(q.enqueue("a", "A", lambda: gate.wait(4)))
+        self.assertFalse(q.enqueue("a", "A", lambda: None))
+        q.enqueue("b", "B", lambda: "unexpected")
+        q.cancel("b")
+        q.enqueue("c", "C", lambda: 1/0)
+        q.enqueue("d", "D", lambda: "ok")
+        gate.set()
+        q.pending.join()
+        self.assertFalse(q.busy())
+        self.assertEqual([item[0] for item in q.snapshot().values()],
+                         ["Disponível", "Cancelado", "Falha", "Disponível"])
+
+    def test_repo_parallel_and_cached(self):
+        from unittest.mock import patch
+        from studio_download import prepare_repo, report, repo_ready
+        names = ["model_index.json", "scheduler/scheduler_config.json"]
+        for tok in ("tokenizer", "tokenizer_2"):
+            names.extend(tok + "/" + n for n in ("merges.txt", "vocab.json", "tokenizer_config.json", "special_tokens_map.json"))
+        for mod in ("text_encoder", "text_encoder_2", "unet", "vae"):
+            stem = "model" if mod.startswith("text") else "diffusion_pytorch_model"
+            names.extend([mod + "/config.json", f"{mod}/{stem}.fp16.safetensors"])
+        barrier = threading.Barrier(2, timeout=4)
+        events = []
+        def download(url, target, *args, **kwargs):
+            target.parent.mkdir(exist_ok=True, parents=True)
+            if target.suffix == ".safetensors":
+                barrier.wait()
+                report("weights", .5)
+            target.write_bytes(b"x")
+        with patch("studio_download.requests.Session.get") as get, patch("studio_download.fetch", side_effect=download) as call:
+            get.return_value.json.return_value = dict(sha="rev", siblings=[dict(rfilename=n, size=1) for n in names])
+            with monitor(threading.Event(), lambda msg, frac: events.append(frac)):
+                path = prepare_repo("test/mock", self.file.parent)
+            self.assertTrue(repo_ready(path))
+            self.assertEqual(events[-1], 1)
+            self.assertEqual(prepare_repo("test/mock", self.file.parent), path)
+            self.assertEqual(call.call_count, 18)
+            get.assert_called_once()
+
     def test_resume(self):
         self.part.write_bytes(payload[:1337])
         events = []

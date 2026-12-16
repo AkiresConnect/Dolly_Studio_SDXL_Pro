@@ -1,20 +1,26 @@
-# Dolly Studio SDXL Pro 3.5 · Testes de criação
+# Dolly Studio SDXL Pro 3.6 · Testes de criação
 
 ## Executar
 
-Abra o Launcher.ipynb deste repositório no Colab com uma GPU e execute a célula. O launcher busca os módulos na branch indicada. Para testar antes de publicar, use o notebook independente Dolly_Studio_3.5_Colab.ipynb entregue com a versão. Ele já inclui os módulos desta revisão. O link gradio.live funciona enquanto o Colab estiver ativo. Quem receber o link usa a mesma GPU e a mesma biblioteca. Recarregue os cadastros na Aba 5 para ver mudanças de outra sessão.
+Abra o Launcher.ipynb deste repositório no Colab com uma GPU e execute a célula. O launcher busca os módulos na branch indicada. Para testar antes de publicar, use o notebook independente Dolly_Studio_3.6_Colab.ipynb entregue com a versão. Ele já inclui os módulos desta revisão. O link gradio.live funciona enquanto o Colab estiver ativo. Quem receber o link usa a mesma GPU e a mesma biblioteca. Recarregue os cadastros na Aba 5 para ver mudanças de outra sessão.
 
-## Criar na versão 3.5
+## Criar na versão 3.6
 
 Digite a descrição no campo Prompt e clique em Gerar imagem. O perfil Prévia usa 16 passos sem um LoRA acelerador. A primeira carga dos modelos internos baixa cerca de 7 GB por modelo. Acompanhe o arquivo atual, MB, velocidade e tempo abaixo da galeria. Uma interrupção preserva a parte recebida para servidores com suporte a Range. A verificação final de SHA-256 se aplica aos pesos dos modelos internos. Os downloads na primeira carga usam o cache da versão 3.5, separado do cache antigo do Hugging Face.
 
-Use **Pré-carregar** ao lado do modelo para baixar e preparar a seleção atual enquanto escreve o prompt. Gerar aguarda o fim da carga na fila da GPU. Se mudar a seleção, a próxima geração aplica a nova combinação. Escolher Manual ou Personalizado abre os respectivos ajustes. O prompt principal inicia sem preset fotográfico. Ação, ambiente e tradução ficam em Cena, estilo e tradução. Em Prompt final e negativo, ative a substituição para editar os dois textos manualmente.
+## Baixar sem ocupar a GPU
 
-Na aba Criar, selecione um LoRA e expanda **Combinar mais LoRAs** para usar até quatro LoRAs personalizados com pesos e triggers independentes. Selecione Nenhum LoRA em uma posição adicional para excluí-la. Limpar o primeiro remove a combinação. A prévia automática inclui os triggers habilitados. O prompt final editado tem precedência. As abas de edição, referência e composição continuam usando apenas o primeiro LoRA.
+Em **Biblioteca** (aba 5) ou **Sistema** (aba 6), selecione um ou mais checkpoints e clique em **Baixar em segundo plano**. A fila é compartilhada entre usuários do mesmo servidor e processa um modelo por vez. Volte a Criar e use um modelo disponível enquanto os outros baixam. Para interromper, selecione os nomes e clique em **Cancelar seleção**. Para retomar, selecione novamente e peça o download. O Colab precisa permanecer ativo.
+
+Arquivos diretos usam uma transferência. Nos repositórios SDXL compatíveis com o formato Diffusers, até dois componentes de pesos podem baixar em paralelo. A velocidade em MB/s é a do arquivo indicado. A porcentagem do repositório considera o conjunto de pesos. O SHA-256, quando fornecido pelo repositório, é calculado durante a transferência. A primeira abertura de um arquivo único ainda pode exigir configurações auxiliares.
+
+Use **Pré-carregar na GPU** ao lado do modelo para baixar e preparar a seleção atual enquanto escreve o prompt. Gerar aguarda o fim da carga na fila da GPU. Se mudar a seleção, a próxima geração aplica a nova combinação. Escolher Manual ou Personalizado abre os respectivos ajustes. O prompt principal inicia sem preset fotográfico. Ação, ambiente e tradução ficam em Cena, estilo e tradução. Em Prompt final e negativo, ative a substituição para editar os dois textos manualmente.
+
+Na aba Criar, abra **LoRAs simultâneos · 0/4** logo abaixo do checkpoint. Selecione até quatro LoRAs diferentes, com pesos e triggers independentes. Cada posição funciona sozinha. Escolher Nenhum LoRA limpa apenas aquela posição. A prévia automática inclui os triggers habilitados. O prompt final editado tem precedência. As abas de edição, referência e composição continuam usando apenas o primeiro LoRA.
 
 Em Biblioteca, a matriz ocupa o painel inteiro e tem rolagem própria. Use **Editar LoRA** para selecionar qualquer cadastro e alterar origem, nome, modelo de treino, família, gatilhos e peso padrão. Se escolher uma família específica, a reclassificação automática mantém a correção. Para voltar à identificação automática, escolha Auto, salve e execute a reclassificação.
 
-Ao comparar pesos, os LoRAs adicionais ficam fixos. Comparar cria três imagens com seed idêntica e pesos 0,4, 0,7 e 1,0. A opção vale para o teste atual e não é salva com o preset.
+Para comparar pesos, preencha a primeira posição. Os LoRAs adicionais ficam fixos. Comparar cria três imagens com seed idêntica e pesos 0,4, 0,7 e 1,0. A opção vale para o teste atual e não é salva com o preset.
 
 ## Guardar os testes
 
@@ -33,6 +39,6 @@ Ao comparar pesos, os LoRAs adicionais ficam fixos. Comparar cria três imagens 
 
 ## Verificação
 
-Rode `python tests/test_studio.py` com Gradio 6.33.1 e Pillow. Os testes substituem o motor de GPU, usam arquivos temporários e não baixam checkpoints. Para testar no Colab, gere duas imagens com seed 42, salve a configuração, mude o peso do LoRA e repita. Confirme as seeds 42 e 43, o perfil exibido, a persistência do peso após carregar e a leitura do ZIP em uma sessão nova.
+Rode `python tests/test_download.py` e `python tests/test_studio.py` com Gradio 6.33.1 e Pillow. Os testes substituem o motor de GPU, usam arquivos temporários e não baixam checkpoints. Para testar no Colab, gere duas imagens com seed 42, salve a configuração, mude o peso do LoRA e repita. Confirme as seeds 42 e 43, o perfil exibido, a persistência do peso após carregar e a leitura do ZIP em uma sessão nova.
 
-Os testes com combinações usam o esquema de biblioteca 3.5. Versões anteriores do aplicativo não leem esse formato. Os cadastros de 3.4 usam o esquema 3.3 e podem ser abertos pela versão nova.
+Os testes com combinações usam o esquema de biblioteca 3.5. Versões anteriores à 3.5 não leem esse formato. Os cadastros de 3.4 usam o esquema 3.3 e podem ser abertos pela versão nova.

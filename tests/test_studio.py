@@ -194,6 +194,12 @@ class TestStudio(unittest.TestCase):
                                              "Livre (sem estilo extra)", "", False, False, *mix)
         self.assertIn("beta", pos)
         self.assertNotIn("alpha", pos)
+        self.values[1] = "none"
+        ui.store_creation("B solo", *self.values, *mix)
+        self.assertEqual(list(ui.restore_creation("B solo")[30:39]), mix)
+        pos, *_ = flows.build_preview_prompt("juggernaut_v9", "none", "cat", "", "", "", "off", False,
+                                             "Livre (sem estilo extra)", "", False, False, *mix)
+        self.assertIn("beta", pos)
         with self.assertRaisesRegex(ValueError, "repetido"):
             flows.resolve_mix(a, [a,.4,True])
 

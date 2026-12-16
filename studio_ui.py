@@ -1,4 +1,8 @@
 import os
+from functools import partial
+from html import escape
+from studio_download import DOWNLOADS
+from studio_core import cached_checkpoint, download_checkpoint, PERSIST_WEIGHTS
 import gradio as gr
 from PIL import Image
 
@@ -41,6 +45,79 @@ from studio_storage import RECIPE_FIELDS, MIX_DEFAULTS
 GPU_QUEUE = {"concurrency_id": "studio_engine", "concurrency_limit": 1}
 
 
+def mix_label(*ids):
+    count = sum(bool(lid and lid != "none") for lid in ids)
+    return gr.update(label=f"LoRAs simultâneos · {count}/4")
+
+
+def transfer_display():
+    snapshot = DOWNLOADS.snapshot()
+    rows = []
+    for ckpt in list(LIBRARY.checkpoints):
+        src = ckpt["source"]
+        state, detail, elapsed = snapshot.get(src, ("", "", 0))
+        if not state or state == "Disponível":
+            if ENGINE.pipe is not None and ENGINE.model_id == src:
+                state = "No motor"
+            elif state == "Disponível" and DOWNLOADS.busy():
+                pass
+            elif cached_checkpoint(src):
+                state = "Em disco"
+            else:
+                state, detail, elapsed = "Não baixado", "", 0
+        if elapsed:
+            detail = f"{detail} · {elapsed//60:02d}:{elapsed%60:02d}"
+        rows.append(f'<div><b>{escape(ckpt["name"].split(" (")[0])}</b><span>{escape(state)}</span>'
+                    f'<small>{escape(detail)}</small></div>')
+    return '<div class="transfer-list">' + ''.join(rows) + '</div>'
+
+
+def transfer_tick():
+    running = DOWNLOADS.busy()
+    return transfer_display(), gr.update(active=running)
+
+
+def transfer_action(ids, cancel=False):
+    if not ids:
+        raise gr.Error("Selecione pelo menos um checkpoint.")
+    for key in ids:
+        item = LIBRARY.get_checkpoint(key)
+        src = item["source"]
+        if cancel:
+            DOWNLOADS.cancel(src)
+        else:
+            DOWNLOADS.enqueue(src, item["name"],
+                              partial(download_checkpoint, src, ENGINE.civitai_token, ENGINE.civitai_red_token))
+    return transfer_tick()
+
+
+def transfer_panel(tab, prefix):
+    target = "Google Drive" if PERSIST_WEIGHTS else "disco do Colab"
+    gr.Markdown(f"### Downloads de checkpoints · {target}")
+    with gr.Row():
+        selection = gr.Dropdown(LIBRARY.get_checkpoint_choices(), value=[], multiselect=True, label="Checkpoints",
+                                elem_id=f"{prefix}-pick", scale=5, min_width=220)
+        enqueue = gr.Button("Baixar em segundo plano", variant="primary", min_width=178, elem_id=f"{prefix}-download")
+        stop = gr.Button("Cancelar seleção", min_width=138)
+        refresh = gr.Button("Atualizar", min_width=90)
+    listing = gr.HTML(elem_id=f"{prefix}-status")
+    timer = gr.Timer(1.5, active=False)
+    def refresh_choices(ids):
+        options = LIBRARY.get_checkpoint_choices()
+        valid = {key for _, key in options}
+        return (gr.update(choices=options, value=[k for k in (ids or []) if k in valid]), *transfer_tick())
+    def reset_choices():
+        return (gr.update(choices=LIBRARY.get_checkpoint_choices(), value=[]), *transfer_tick())
+    options = dict(queue=False, show_progress="hidden")
+    outputs = [listing, timer]
+    tab.select(fn=reset_choices, outputs=[selection, *outputs], **options)
+    refresh.click(fn=refresh_choices, inputs=selection, outputs=[selection, *outputs], **options)
+    enqueue.click(fn=transfer_action, inputs=selection, outputs=outputs, **options)
+    stop.click(fn=lambda ids: transfer_action(ids, True), inputs=selection, outputs=outputs, **options)
+    timer.tick(fn=transfer_tick, outputs=outputs, **options)
+    return reset_choices, [selection, *outputs]
+
+
 def recipe_choices():
     return gr.update(choices=sorted(LIBRARY.recipes), value=None)
 
@@ -49,7 +126,7 @@ def store_creation(name, *values):
     name = (name or "").strip()
     try:
         LIBRARY.get_checkpoint(values[0])
-        if not values[1] or values[1] == "none":
+        if not any(v and v != "none" for v in values[len(RECIPE_FIELDS)::3]):
             values = values[:len(RECIPE_FIELDS)]
         resolve_mix(values[1], values[len(RECIPE_FIELDS):])
         LIBRARY.save_recipe(name, values)
@@ -323,28 +400,26 @@ def build_ui() -> gr.Blocks:
                         with gr.Row():
                             ckpt_dd = gr.Dropdown(choices=LIBRARY.get_checkpoint_choices(), value="juggernaut_v9",
                                                   label="Modelo", min_width=155, scale=5)
-                            lora_dd = gr.Dropdown(choices=LIBRARY.get_lora_choices(), value="none",
-                                                  label="LoRA", elem_id="primary-lora", min_width=130, scale=4)
-                            preload_btn = gr.Button("Pré-carregar", size="sm", scale=0, min_width=104, elem_id="preload")
-                        with gr.Group(visible=False, elem_id="lora-panel") as lora_panel:
-                            lora_weight_slider = gr.Slider(.1, 1.5, value=.85, step=.05, label="Peso do LoRA 1")
-                            with gr.Row():
-                                auto_triggers = gr.Checkbox(value=True, label="Triggers do LoRA 1")
-                                compare_lora = gr.Checkbox(value=False, label="Comparar LoRA 1 · 0,4 / 0,7 / 1,0")
-                            lora_hint_md = gr.Markdown("")
-                            compat_banner_md = gr.Markdown(initial_compat)
+                            preload_btn = gr.Button("Pré-carregar na GPU", size="sm", scale=0, min_width=145, elem_id="preload")
+                        with gr.Accordion("LoRAs simultâneos · 0/4", open=False, elem_id="lora-panel") as lora_panel:
                             mix_fields, mix_ids, mix_hints = [], [], []
-                            with gr.Accordion("Combinar mais LoRAs", open=False):
-                                for number in (2, 3, 4):
-                                    with gr.Row():
-                                        selector = gr.Dropdown(choices=LIBRARY.get_lora_choices(), value="none",
-                                                               label=f"LoRA {number}", elem_id=f"extra-{number}", min_width=125, scale=3)
-                                        weight = gr.Slider(.1, 1.5, value=.85, step=.05, label="Peso", min_width=110, scale=2)
-                                        trigger = gr.Checkbox(value=True, label="Triggers", min_width=84)
-                                    hint = gr.Markdown("")
+                            for number in range(1, 5):
+                                with gr.Row():
+                                    selector = gr.Dropdown(choices=LIBRARY.get_lora_choices(), value="none",
+                                                           label=f"LoRA {number}", elem_id="primary-lora" if number==1 else f"extra-{number}",
+                                                           min_width=145, scale=3)
+                                    weight = gr.Slider(.1, 1.5, value=.85, step=.05, label="Peso", min_width=110, scale=2)
+                                    trigger = gr.Checkbox(value=True, label="Triggers", min_width=84)
+                                hint = gr.Markdown("")
+                                if number == 1:
+                                    lora_dd, lora_weight_slider, auto_triggers = selector, weight, trigger
+                                    lora_hint_md = hint
+                                    compat_banner_md = gr.Markdown("")
+                                else:
                                     mix_fields.extend([selector, weight, trigger])
                                     mix_ids.append(selector)
                                     mix_hints.append(hint)
+                            compare_lora = gr.Checkbox(value=False, label="Comparar pesos do LoRA 1 · 0,4 / 0,7 / 1,0")
                         character_prompt = gr.Textbox(label="Prompt", lines=5, max_lines=12,
                             placeholder="Descreva a imagem que você quer criar…", elem_id="mainprompt")
                         with gr.Row():
@@ -550,7 +625,8 @@ def build_ui() -> gr.Blocks:
                         multi_status = gr.Textbox(label="Log Multi-Sujeito", lines=4, interactive=False)
 
             # ==================== ABA 5: BIBLIOTECA (MODELOS, LORAS & COMPATIBILIDADE) ====================
-            with gr.Tab("Biblioteca"):
+            with gr.Tab("Biblioteca") as library_tab:
+                library_downloads = transfer_panel(library_tab, "library")
                 lib_summary = gr.HTML(LIBRARY.summary_html(), elem_id="compatibility")
                 lib_status = gr.Textbox(label="Biblioteca", show_label=False, lines=1, max_lines=3,
                                         interactive=False, placeholder="Escolha um cadastro para editar ou adicione um modelo.")
@@ -646,7 +722,8 @@ def build_ui() -> gr.Blocks:
                         refresh_library_btn = gr.Button("Atualizar cadastros e ZIP desta sessão")
 
             # ==================== ABA 6: AJUSTES AVANÇADOS & SISTEMA ====================
-            with gr.Tab("Sistema"):
+            with gr.Tab("Sistema") as system_tab:
+                system_downloads = transfer_panel(system_tab, "system")
                 gr.Markdown(
                     "Controles técnicos de inferência, chaves de API (.com e .red) e manutenção. "
                     "A Aba 1 tem parâmetros manuais próprios. Negativo, anatomia, formato de arquivo e memória são comuns."
@@ -727,8 +804,10 @@ def build_ui() -> gr.Blocks:
         res_choice.change(lambda v: gr.update(visible=v == "custom"), res_choice, size_panel, queue=False)
         quality_profile.input(lambda v: gr.update(open=True) if v == "manual" else gr.update(), quality_profile, advanced, queue=False)
         res_choice.input(lambda v: gr.update(open=True) if v == "custom" else gr.update(), res_choice, advanced, queue=False)
-        lora_dd.change(lambda lid: (gr.update(visible=bool(lid and lid != "none")), False),
-                       lora_dd, [lora_panel, compare_lora], queue=False)
+        selectors = [lora_dd, *mix_ids]
+        gr.on(triggers=[c.change for c in selectors], fn=mix_label, inputs=selectors,
+              outputs=lora_panel, queue=False, show_progress="hidden")
+        lora_dd.change(lambda: False, outputs=compare_lora, queue=False)
         summary_inputs = [quality_profile, create_accel, create_sampler, create_steps, create_cfg, manual_face_fix]
         for component in summary_inputs:
             component.change(fn=profile_summary, inputs=summary_inputs, outputs=effective, queue=False)
@@ -869,8 +948,6 @@ def build_ui() -> gr.Blocks:
             selector.input(lambda lid: (LIBRARY.get_lora(lid) or {}).get("default_weight", .85),
                            selector, mix_fields[index * 3 + 1], queue=False)
             gr.on(triggers=[selector.change, ckpt_dd.change], fn=extra_hint, inputs=[selector, ckpt_dd], outputs=hint)
-        lora_dd.change(lambda lid: [gr.update() if lid and lid != "none" else "none" for _ in mix_ids],
-                      lora_dd, mix_ids, queue=False)
         edited = save_lora_changes.click(
             fn=update_lora, inputs=[edit_lid, *edit_values, ckpt_dd, lora_dd],
             outputs=lib_common_out + [lora_weight_slider, lora_hint_md, compat_banner_md, lib_status], **GPU_QUEUE,
@@ -882,7 +959,7 @@ def build_ui() -> gr.Blocks:
             fn=handle_add_checkpoint,
             inputs=[new_ckpt_name, new_ckpt_src, new_ckpt_family, new_ckpt_validate, lora_dd],
             outputs=lib_common_out + [compat_banner_md, new_ckpt_name, new_ckpt_src, lib_status],
-        )
+        ).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
         add_lora_btn.click(
             **GPU_QUEUE,
             fn=handle_add_lora,
@@ -906,7 +983,7 @@ def build_ui() -> gr.Blocks:
             fn=handle_remove_checkpoint,
             inputs=[rem_ckpt_dd, lora_dd],
             outputs=lib_common_out + [compat_banner_md, lib_status],
-        )
+        ).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
         rem_lora_btn.click(
             **GPU_QUEUE,
             fn=handle_remove_lora,
@@ -927,7 +1004,8 @@ def build_ui() -> gr.Blocks:
             fn=handle_import_library, **GPU_QUEUE,
             inputs=[import_lib_file],
             outputs=lib_common_out + [compat_banner_md, lib_status],
-        ).then(fn=recipe_choices, outputs=recipe_dd).then(**refresh_slots)
+        ).then(fn=recipe_choices, outputs=recipe_dd).then(**refresh_slots).then(
+            fn=library_downloads[0], outputs=library_downloads[1], queue=False)
 
         # Eventos da Aba 6 (Sistema)
         refresh_sys_btn.click(fn=ENGINE.get_status_text, outputs=[sys_status])
@@ -975,6 +1053,12 @@ STUDIO_CSS = """
 .dolly-head small { font-size:12px; letter-spacing:.04em; opacity:.73; }
 #lora-panel .prose {padding:4px 12px; font-size:13px;}
 #preload {align-self:center; min-height:40px; margin: 12px 6px 0 0;}
+.transfer-list {max-height:200px;overflow:auto;border:1px solid var(--border-color-primary);border-radius:12px;margin-bottom:6px}
+.transfer-list>div {display:grid;grid-template-columns:minmax(160px,1fr) 125px 2fr;gap:12px;padding:9px 14px;align-items:center;font-size:14px;overflow-wrap:anywhere}
+.transfer-list>div:nth-child(odd){background:rgba(100,140,150,.09)}
+.transfer-list small {font-size:13px;font-variant-numeric:tabular-nums}
+.transfer-list span {color:var(--body-text-color-subdued)}
+@media(max-width:700px){.transfer-list>div{grid-template-columns:1fr 110px}.transfer-list small{grid-column:1/-1}}
 #compatibility {width:100%; min-width:0; overflow:hidden;}
 .matrix-card {padding:18px 22px; border:1px solid var(--border-color-primary); border-radius:16px; background:var(--block-background-fill); color:var(--body-text-color);}
 .matrix-card h3 {display:flex; justify-content:space-between; align-items:center; gap:12px; font-size:19px; margin:0 0 14px;}

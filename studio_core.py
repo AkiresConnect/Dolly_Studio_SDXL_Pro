@@ -2,7 +2,8 @@ from collections import deque
 import gc
 import hashlib
 import requests
-from studio_download import fetch, prepare_repo, report
+from studio_download import DOWNLOADS, fetch, prepare_repo, report, repo_folder, repo_ready
+from pathlib import Path
 import json
 import logging
 import math
@@ -351,6 +352,54 @@ def resolve_civitai_url_and_token(
     return url_clean, "", ""
 
 
+def weights_root():
+    return os.path.join(DRIVE_OUTPUT_DIR, "pesos") if PERSIST_WEIGHTS else CACHE_DIR
+
+
+def normalize_download(url):
+    return url.replace("/blob/", "/resolve/", 1) if urlparse(url).hostname == "huggingface.co" else url
+
+
+def checkpoint_target(source):
+    if source.startswith("http"):
+        directory = Path(weights_root()) / "checkpoints" if PERSIST_WEIGHTS else Path(CACHE_DIR)
+        return directory / _build_safe_cache_filename(normalize_download(source))
+    if os.path.isdir(source) or source.endswith(".safetensors") or os.path.isabs(source):
+        return Path(source)
+    return repo_folder(source, weights_root())
+
+
+def cached_checkpoint(source):
+    target = checkpoint_target(source)
+    if target.is_file():
+        return target.stat().st_size > 0
+    if target.is_dir():
+        return (target / "model_index.json").is_file() if os.path.isdir(source) else repo_ready(target)
+    return False
+
+
+def download_checkpoint(source, token="", red_token=""):
+    """Somente disco. Não chama from_pretrained, nem altera o motor ativo."""
+    if PERSIST_WEIGHTS and not os.path.isdir(os.path.dirname(DRIVE_OUTPUT_DIR)):
+        raise RuntimeError("Monte o Drive ou desative PESOS_NO_DRIVE.")
+    if source.startswith("http"):
+        path = download_with_curl(source, CACHE_DIR, token, red_token)
+        report("Validando checkpoint SDXL")
+        info = inspect_safetensors_file(path)
+        if info["kind"] != "unknown" and (not info["compatible_sdxl"] or not info["kind"].startswith("checkpoint")):
+            raise ValueError("Arquivo incompatível com checkpoint SDXL. " + info["summary"])
+        return f"{os.path.getsize(path)/1e9:.2f} GB em disco"
+    if os.path.isabs(source) or source.endswith(".safetensors") or os.path.isdir(source):
+        if not cached_checkpoint(source):
+            raise ValueError("Arquivo ou diretório local indisponível.")
+        return "Arquivo local"
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", source):
+        raise ValueError("Use um link direto ou o identificador autor/modelo do Hugging Face.")
+    folder = Path(prepare_repo(source, weights_root()))
+    manifest = json.loads((folder / ".ready.json").read_text(encoding="utf-8"))
+    return f"{sum(manifest.values())/1e9:.2f} GB em disco"
+
+
 def download_with_curl(
     url: str,
     dest_dir: str,
@@ -359,8 +408,7 @@ def download_with_curl(
     default_ext: str = ".safetensors",
 ) -> str:
     """Baixa pesos com retomada HTTP em links diretos."""
-    if urlparse(url).hostname == "huggingface.co":
-        url = url.replace("/blob/", "/resolve/", 1)
+    url = normalize_download(url)
     url_final, _, secret_name = resolve_civitai_url_and_token(
         url, civitai_token=civitai_token, civitai_red_token=civitai_red_token
     )
@@ -609,6 +657,13 @@ def get_disk_usage_text(path: str = "/content") -> str:
 
 
 def clear_disk_cache() -> str:
+    with DOWNLOADS.lock:
+        if DOWNLOADS.busy():
+            return "Há downloads em andamento. Aguarde ou cancele antes de limpar o cache."
+        return _clear_local_files()
+
+
+def _clear_local_files():
     removed = 0
     freed = 0
     for root, _, files in os.walk(CACHE_DIR):
@@ -869,6 +924,9 @@ class StudioEngine:
         ):
             return self.pipe
 
+        if DOWNLOADS.busy(model_id):
+            raise ValueError("Este checkpoint está na fila de downloads. Use um modelo disponível enquanto ele baixa.")
+
         if self.pipe is not None:
             del self.pipe
             self.pipe = None
@@ -896,7 +954,7 @@ class StudioEngine:
             report("Lendo checkpoint e configurando os encoders SDXL")
             pipe = self._load_single_file_with_fallback(ckpt_path)
         elif model_id in ("RunDiffusion/Juggernaut-XL-v9", "SG161222/RealVisXL_V4.0",
-                          "cagliostrolab/animagine-xl-3.1") or os.path.isdir(model_id):
+                          "cagliostrolab/animagine-xl-3.1") or os.path.isdir(model_id) or cached_checkpoint(model_id):
             storage = CACHE_DIR
             if PERSIST_WEIGHTS and not os.path.isdir(model_id):
                 if not os.path.isdir(os.path.dirname(DRIVE_OUTPUT_DIR)):

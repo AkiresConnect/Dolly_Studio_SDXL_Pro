@@ -3,11 +3,38 @@ from inference_cpu import flows, root, sys, Path
 import studio_ui as ui
 from playwright.sync_api import sync_playwright
 import logging
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from inference_cpu import torch, save_file
+from safetensors.torch import save
+from studio_download import DOWNLOADS
+
+payload = save({"model.diffusion_model.input_blocks.0.0.weight": torch.ones(1024,1024),
+                "model.diffusion_model.label_emb.0.0.weight": torch.ones(8)})
+release = threading.Event()
+started = threading.Event()
+
+
+class Server(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload[:1024**2])
+        started.set()
+        release.wait(24)
+        self.wfile.write(payload[1024**2:])
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+source = f"http://127.0.0.1:{server.server_port}/test.safetensors"
+
 
 flows.LIBRARY.get_checkpoint("juggernaut_v9")["source"] = sys.argv[1]
 flows.RESOLUTIONS["sq_1024"] = (64, 64)
 lib = flows.LIBRARY
-lib.add_checkpoint("Ilustração XL", "teste-il", family="Illustrious")
+lib.add_checkpoint("Ilustração XL", source, family="Illustrious")
 lib.add_checkpoint("Pony Diffusion V6 XL", "teste-p", family="Pony")
 examples = [
     ("Editorial · luz natural e textura de pele", "SDXL 1.0", "RealVisXL_V4.0.safetensors", "editorial, soft light"),
@@ -32,11 +59,11 @@ try:
         page.goto(url + "?__theme=dark")
         page.locator("#mainprompt textarea").wait_for(timeout=20000)
         page.wait_for_timeout(1600)
-        page.screenshot(path="../Dolly_Studio_3.5.png")
+        page.screenshot(path="../Dolly_Studio_3.6.png")
         page.set_default_timeout(7000)
         page.get_by_role("tab", name="Biblioteca").click()
         page.wait_for_timeout(600)
-        page.screenshot(path="../Dolly_Matriz_3.5.png")
+        page.screenshot(path="../Dolly_Downloads_3.6.png")
         assert page.locator(".matrix-card").bounding_box()["width"] > 1150
         assert page.locator(".matrix-scroll td").first.bounding_box()["height"] < 115
         page.locator("#edit-lora input").first.click()
@@ -50,6 +77,15 @@ try:
         assert page.locator(".matrix-scroll td").first.bounding_box()["width"] > 170
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth+2")
         page.set_viewport_size({"width":1366,"height":800})
+        picker = page.locator("#library-pick input").first
+        picker.click()
+        picker.fill("Ilustração XL")
+        page.wait_for_timeout(300)
+        picker.press("Enter")
+        picker.press("Escape")
+        page.locator("#library-download").click()
+        assert started.wait(5)
+        page.locator("#library-status").get_by_text("Baixando", exact=True).wait_for()
         page.get_by_role("tab", name="Criar").click()
         page.locator("#preload").click()
         page.locator("#mainprompt textarea").fill("writing during load")
@@ -65,6 +101,21 @@ try:
         finally:
             print("STATUS", page.locator("#job-status textarea").first.input_value())
             page.screenshot(path="../auditoria/teste_ui.png")
+        assert DOWNLOADS.busy(source)
+        release.set()
+        DOWNLOADS.pending.join()
+        assert DOWNLOADS.snapshot()[source][0] == "Disponível", DOWNLOADS.snapshot()
+        print("Geração com download concorrente OK")
+        for i in range(2):
+            tensors = {}
+            for name, layer in flows.ENGINE.pipe.unet.named_modules():
+                if name.endswith("attn2.to_q"):
+                    tensors[f"unet.{name}.lora_A.weight"] = torch.randn(2, layer.in_features) * .1
+                    tensors[f"unet.{name}.lora_B.weight"] = torch.randn(layer.out_features, 2) * .1
+            dest = Path(root.name) / f"lora{i}.safetensors"
+            save_file(tensors, str(dest), metadata={"ss_base_model_version":"sdxl"})
+            lib.get_lora(str(i))["source"] = str(dest)
+        del layer
         def choose(selector, name):
             input_box = page.locator(selector + " input").first
             input_box.click()
@@ -73,19 +124,27 @@ try:
             input_box.press("Enter")
             page.wait_for_timeout(550)
             assert input_box.input_value() == name, input_box.input_value()
+        page.get_by_text("LoRAs simultâneos · 0/4", exact=True).first.click()
         choose("#primary-lora", examples[0][0])
-        page.get_by_text("Combinar mais LoRAs", exact=True).first.click()
         choose("#extra-2", examples[1][0])
         page.wait_for_timeout(1200)
         page.evaluate("window.scrollTo(0,0)")
-        page.screenshot(path="../Dolly_LoRAs_3.5.png")
+        page.screenshot(path="../Dolly_LoRAs_3.6.png")
         page.get_by_text("Prompt final e negativo",exact=True).first.click()
         page.get_by_text("Montar prévia",exact=True).first.click()
         page.wait_for_function("Array.from(document.querySelectorAll('textarea')).some(t=>t.value.includes('updated, trigger') && t.value.includes('watercolor, ink'))")
         print("Combinação na prévia OK")
+        page.get_by_text("Gerar imagem", exact=True).first.click()
+        page.wait_for_function("document.querySelector('#job-status textarea').value.includes('aquarela')",timeout=16000)
+        assert len(flows.ENGINE.pipe.get_active_adapters()) == 2
+        print("Dois LoRAs pelo navegador OK")
         browser.close()
 finally:
+    release.set()
+    server.shutdown()
+    server.server_close()
     demo.close()
+    flows.ENGINE.unload_all()
     import time
     time.sleep(.6)
     for handler in list(logging.getLogger().handlers):

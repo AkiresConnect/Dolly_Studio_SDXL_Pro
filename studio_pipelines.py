@@ -90,9 +90,7 @@ def token_summary(stats, cfg=None):
 
 def resolve_mix(primary_id, values):
     primary = LIBRARY.get_lora(primary_id)
-    if not primary:
-        return []
-    sources = {primary["source"]}
+    sources = {primary["source"]} if primary else set()
     selected = []
     for lid, weight, triggers in zip(values[::3], values[1::3], values[2::3], strict=True):
         item = LIBRARY.get_lora(lid)
@@ -376,7 +374,7 @@ def run_txt2img(
 
         extras = resolve_mix(lora_id, (lora_2, weight_2, triggers_2, lora_3, weight_3, triggers_3, lora_4, weight_4, triggers_4))
         if compare_lora and not lora:
-            raise ValueError("Selecione um LoRA para comparar pesos.")
+            raise ValueError("Selecione o LoRA 1 para comparar pesos.")
         if use_edited_final and not final_prompt:
             raise ValueError("Preencha o positivo final ou desative o uso do prompt editado.")
         if bool(use_edited_final) and final_prompt:
