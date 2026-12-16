@@ -9,11 +9,14 @@ from studio_core import (
     SAMPLER_CHOICES,
     STOP_EVENT,
     clear_disk_cache,
+    clear_ui_logs,
     create_batch_zip,
+    get_recent_logs,
 )
-from studio_library import CHECKPOINT_FAMILIES, LIBRARY
+from studio_library import CHECKPOINT_FAMILIES, LIBRARY, LORA_FAMILY_CHOICES
 from studio_pipelines import (
     ENGINE,
+    build_preview_prompt,
     run_edit_inpaint,
     run_ip_adapter_generation,
     run_multi_subject_composer,
@@ -40,12 +43,18 @@ def sync_profile_to_advanced(profile: str):
     return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
 
 
-def on_lora_dropdown_change(lora_id: str):
+def on_model_or_lora_change(ckpt_id: str, lora_id: str):
+    compat_md = LIBRARY.get_compatibility_markdown(ckpt_id, lora_id)
     lr = LIBRARY.get_lora(lora_id)
     if not lr:
-        return 0.85, "Nenhum LoRA ativo."
+        return 0.85, "*Nenhum LoRA ativo.*", compat_md
     trig = lr["trigger_words"] or "Sem trigger words cadastradas."
-    return lr["default_weight"], f"Triggers do LoRA: {trig}"
+    base_txt = f" | Treinado em: `{lr['base_hint']}`" if lr.get("base_hint") else ""
+    return lr["default_weight"], f"**Triggers do LoRA:** `{trig}`{base_txt}", compat_md
+
+
+def on_ckpt_change_only(ckpt_id: str, lora_id: str):
+    return LIBRARY.get_compatibility_markdown(ckpt_id, lora_id)
 
 
 def on_positive_preset_select(preset_name: str):
@@ -61,7 +70,7 @@ def apply_scene_assistants(style_k: str, cam_k: str, light_k: str, env_k: str, c
 
 def stop_batch():
     STOP_EVENT.set()
-    return "Solicitação de parada enviada. Encerrando após a imagem atual..."
+    return "Parada solicitada! Interrompendo passo atual...", get_recent_logs()
 
 
 def on_gallery_select(batch_meta, evt: gr.SelectData):
@@ -104,10 +113,11 @@ def _library_refresh_outputs(select_ckpt=None, select_lora=None, select_pos_pres
         if select_pos_preset
         else gr.update(choices=pos_names)
     )
-    return ckpt_upd, rem_ckpt_upd, lora_upd, rem_lora_upd, pos_upd, LIBRARY.get_summary_markdown()
+    backup_upd = gr.update(value=LIBRARY.export_backup_zip())
+    return ckpt_upd, rem_ckpt_upd, lora_upd, rem_lora_upd, pos_upd, backup_upd, LIBRARY.get_summary_markdown()
 
 
-def handle_add_checkpoint(name, source, family, validate_now):
+def handle_add_checkpoint(name, source, family, validate_now, cur_lora_id):
     try:
         new_id, msg = LIBRARY.add_checkpoint(
             name=name,
@@ -115,40 +125,60 @@ def handle_add_checkpoint(name, source, family, validate_now):
             family=family,
             validate_now=bool(validate_now),
             civitai_token=ENGINE.civitai_token,
+            civitai_red_token=ENGINE.civitai_red_token,
         )
-        return (*_library_refresh_outputs(select_ckpt=new_id), "", "", msg)
+        compat = LIBRARY.get_compatibility_markdown(new_id, cur_lora_id)
+        return (*_library_refresh_outputs(select_ckpt=new_id), compat, "", "", msg)
     except Exception as exc:
-        return (gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), LIBRARY.get_summary_markdown(), name, source, f"ERRO: {exc}")
+        return (
+            gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
+            LIBRARY.get_summary_markdown(), gr.update(), name, source, f"ERRO: {exc}",
+        )
 
 
-def handle_add_lora(name, source, weight, triggers, validate_now):
+def handle_add_lora(name, source, weight, triggers, family_override, validate_now, cur_ckpt_id):
     try:
         new_id, msg = LIBRARY.add_lora(
             name=name,
             source=source,
             default_weight=float(weight),
             trigger_words=triggers,
+            family_override=family_override,
             validate_now=bool(validate_now),
             civitai_token=ENGINE.civitai_token,
+            civitai_red_token=ENGINE.civitai_red_token,
         )
         lr = LIBRARY.get_lora(new_id)
-        trig_hint = f"Triggers do LoRA: {lr['trigger_words'] or 'Nenhuma'}" if lr else ""
-        return (*_library_refresh_outputs(select_lora=new_id), float(weight), trig_hint, "", "", "", msg)
+        trig_hint = f"**Triggers do LoRA:** `{lr['trigger_words'] or 'Nenhuma'}`" if lr else "*Nenhum LoRA ativo.*"
+        compat = LIBRARY.get_compatibility_markdown(cur_ckpt_id, new_id)
+        return (*_library_refresh_outputs(select_lora=new_id), float(weight), trig_hint, compat, "", "", "", msg)
     except Exception as exc:
         return (
-            gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
-            LIBRARY.get_summary_markdown(), gr.update(), gr.update(), name, source, triggers, f"ERRO: {exc}",
+            gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
+            LIBRARY.get_summary_markdown(), gr.update(), gr.update(), gr.update(),
+            name, source, triggers, f"ERRO: {exc}",
         )
 
 
-def handle_remove_checkpoint(ckpt_id):
+def handle_reclassify_loras(cur_ckpt_id, cur_lora_id):
+    msg = LIBRARY.reclassify_saved_loras(
+        civitai_token=ENGINE.civitai_token,
+        civitai_red_token=ENGINE.civitai_red_token,
+    )
+    compat = LIBRARY.get_compatibility_markdown(cur_ckpt_id, cur_lora_id)
+    return (*_library_refresh_outputs(select_ckpt=cur_ckpt_id, select_lora=cur_lora_id), compat, msg)
+
+
+def handle_remove_checkpoint(ckpt_id, cur_lora_id):
     msg = LIBRARY.remove_checkpoint(ckpt_id)
-    return (*_library_refresh_outputs(select_ckpt="juggernaut_v9"), msg)
+    compat = LIBRARY.get_compatibility_markdown("juggernaut_v9", cur_lora_id)
+    return (*_library_refresh_outputs(select_ckpt="juggernaut_v9"), compat, msg)
 
 
-def handle_remove_lora(lora_id):
+def handle_remove_lora(lora_id, cur_ckpt_id):
     msg = LIBRARY.remove_lora(lora_id)
-    return (*_library_refresh_outputs(select_lora="none"), 0.85, "Nenhum LoRA ativo.", msg)
+    compat = LIBRARY.get_compatibility_markdown(cur_ckpt_id, "none")
+    return (*_library_refresh_outputs(select_lora="none"), 0.85, "*Nenhum LoRA ativo.*", compat, msg)
 
 
 def handle_save_positive_preset(preset_name, preset_text):
@@ -156,47 +186,69 @@ def handle_save_positive_preset(preset_name, preset_text):
         msg = LIBRARY.save_positive_preset(preset_name, preset_text)
         return (*_library_refresh_outputs(select_pos_preset=preset_name.strip()), "", msg)
     except Exception as exc:
-        return (gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), LIBRARY.get_summary_markdown(), preset_name, f"ERRO: {exc}")
+        return (
+            gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
+            LIBRARY.get_summary_markdown(), preset_name, f"ERRO: {exc}",
+        )
 
 
 def handle_import_library(file_obj):
+    if file_obj is None:
+        return (
+            gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
+            LIBRARY.get_summary_markdown(), gr.update(), "Selecione um arquivo .zip ou .json.",
+        )
     try:
         fpath = file_obj.name if hasattr(file_obj, "name") else str(file_obj)
         msg = LIBRARY.import_backup_file(fpath)
-        return (*_library_refresh_outputs(select_ckpt="juggernaut_v9", select_lora="none"), msg)
+        compat = LIBRARY.get_compatibility_markdown("juggernaut_v9", "none")
+        return (*_library_refresh_outputs(select_ckpt="juggernaut_v9", select_lora="none"), compat, msg)
     except Exception as exc:
-        return (gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), LIBRARY.get_summary_markdown(), f"ERRO: {exc}")
+        return (
+            gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
+            LIBRARY.get_summary_markdown(), gr.update(), f"ERRO: {exc}",
+        )
 
 
-def apply_civitai_token(token_str: str):
-    msg = ENGINE.set_civitai_token(token_str)
-    return ENGINE.get_status_text(), msg
+def apply_civitai_tokens(token_com: str, token_red: str):
+    msgs = []
+    if token_com is not None:
+        msgs.append(ENGINE.set_civitai_token(token_com))
+    if token_red is not None:
+        msgs.append(ENGINE.set_civitai_red_token(token_red))
+    return ENGINE.get_status_text(), " | ".join(msgs), get_recent_logs()
 
 
 def preload_ip_adapter(mode: str, ckpt_id: str, use_offload: bool):
     ckpt = LIBRARY.get_checkpoint(ckpt_id)
     ENGINE.ensure_base_model(ckpt["source"], bool(use_offload))
     ENGINE.ensure_ip_adapter(mode, 0.65)
-    return ENGINE.get_status_text(), f"IP-Adapter ({mode}) baixado e pronto."
+    return ENGINE.get_status_text(), f"IP-Adapter ({mode}) baixado e pronto.", get_recent_logs()
 
 
 def build_ui() -> gr.Blocks:
     default_pos_name = LIBRARY.get_positive_preset_names()[0]
     default_pos_text = LIBRARY.positive_presets.get(default_pos_name, "")
+    initial_compat = LIBRARY.get_compatibility_markdown("juggernaut_v9", "none")
+    initial_backup_zip = LIBRARY.export_backup_zip()
+    offload_label = (
+        "Economizar VRAM (CPU Offload — ligado automaticamente p/ T4 / ≤16GB)"
+        if ENGINE.recommended_offload
+        else "Economizar VRAM (CPU Offload — opcional na L4 / 24GB)"
+    )
 
-    with gr.Blocks(title="Dolly Studio SDXL Pro v3") as demo:
+    with gr.Blocks(title="Dolly Studio SDXL Pro v3.1") as demo:
         gr.Markdown(
-            f"## Dolly Studio SDXL Pro — `{ENGINE.gpu_name}` "
-            f"| Precisão: `{str(ENGINE.dtype).replace('torch.', '')}` | Interface Limpa & Modular"
+            f"## Dolly Studio SDXL Pro v3.1 — `{ENGINE.gpu_name}` ({ENGINE.vram_gb:.1f} GB) "
+            f"| Precisão: `{str(ENGINE.dtype).replace('torch.', '')}` | Prompts até 600 tokens"
         )
 
         batch_state = gr.State([])
         selected_path_state = gr.State("")
 
         with gr.Tabs():
-            # ==================== ABA 1: CRIAR (ESTÚDIO RÁPIDO E LIMPO) ====================
+            # ==================== ABA 1: CRIAR ====================
             with gr.Tab("1. Criar"):
-                # Barra superior de troca rápida (Modelos, LoRA, Qualidade, Formato, Quantidade)
                 with gr.Row():
                     ckpt_dd = gr.Dropdown(
                         choices=LIBRARY.get_checkpoint_choices(),
@@ -227,8 +279,10 @@ def build_ui() -> gr.Blocks:
                     )
                     num_images = gr.Slider(1, 16, value=1, step=1, label="Qtd", scale=1)
 
+                compat_banner_md = gr.Markdown(initial_compat)
+
                 with gr.Row():
-                    # Coluna esquerda: Caixas de Prompt Estruturadas + Botão Gerar ao lado
+                    # Coluna esquerda: Caixas estruturadas + Prompt Final Editavel
                     with gr.Column(scale=5):
                         with gr.Row():
                             character_prompt = gr.Textbox(
@@ -237,9 +291,9 @@ def build_ui() -> gr.Blocks:
                                 placeholder="Ex.: jovem mulher de cabelo vermelho, jaqueta jeans, expressão natural...",
                                 scale=4,
                             )
-                            with gr.Column(scale=1, min_width=140):
+                            with gr.Column(scale=1, min_width=145):
                                 gen_btn = gr.Button("Gerar Imagens", variant="primary", size="lg")
-                                stop_btn = gr.Button("Parar Lote", variant="stop")
+                                stop_btn = gr.Button("Parar Agora", variant="stop")
 
                         with gr.Row():
                             scene_action_prompt = gr.Textbox(
@@ -250,7 +304,7 @@ def build_ui() -> gr.Blocks:
                             environment_prompt = gr.Textbox(
                                 label="3. Cenário / Ambiente",
                                 lines=2,
-                                placeholder="Ex.: rua urbana à noite com asfalto molhado, luzes de lojas desfocadas ao fundo...",
+                                placeholder="Ex.: rua urbana à noite com asfalto molhado, luzes de lojas ao fundo...",
                             )
 
                         with gr.Row():
@@ -261,19 +315,38 @@ def build_ui() -> gr.Blocks:
                                 scale=2,
                             )
                             translate_pt = gr.Checkbox(
-                                value=True, label="Traduzir PT → EN automaticamente", scale=1
+                                value=True, label="Traduzir PT → EN", scale=1
                             )
                             auto_triggers = gr.Checkbox(
                                 value=True, label="Usar Triggers do LoRA", scale=1
                             )
 
                         positive_tech_prompt = gr.Textbox(
-                            label="4. Prompts Positivos / Técnicos (Lente, Iluminação, Ângulo, Estilo — mantém salvo entre gerações)",
+                            label="4. Prompts Positivos / Técnicos (Lente, Iluminação, Ângulo, Estilo)",
                             lines=2,
                             value=default_pos_text,
-                            placeholder="Ex.: candid 35mm photography, 50mm lens f/2.0, golden hour lighting, sharp focus...",
+                            placeholder="Ex.: candid 35mm photography, 50mm lens f/2.0, golden hour lighting...",
                         )
                         lora_hint_md = gr.Markdown("*Nenhum LoRA ativo.*")
+
+                        with gr.Accordion("Prompt Final (Prévia e Edição Direta — remova ou altere o que quiser)", open=False):
+                            with gr.Row():
+                                preview_prompt_btn = gr.Button("Montar / Traduzir Prévia Agora")
+                                use_edited_final = gr.Checkbox(
+                                    value=False,
+                                    label="Usar Prompt Final Editado abaixo (ignora montagem automática)",
+                                )
+                            token_info_md = gr.Markdown("*Clique em 'Montar Prévia' ou gere para ver a contagem de tokens.*")
+                            edited_pos_prompt = gr.Textbox(
+                                label="Prompt Positivo Final (editável)",
+                                lines=3,
+                                interactive=True,
+                            )
+                            edited_neg_prompt = gr.Textbox(
+                                label="Prompt Negativo Final (editável)",
+                                lines=2,
+                                interactive=True,
+                            )
 
                         with gr.Accordion("Assistente Rápido de Estilo, Lente, Iluminação e Cenário (Opcional)", open=False):
                             with gr.Row():
@@ -302,29 +375,31 @@ def build_ui() -> gr.Blocks:
                                 apply_assist_btn = gr.Button("Preencher Caixas 3 e 4 com Seleções")
                                 clear_tech_btn = gr.Button("Limpar Caixa 4")
 
-                        with gr.Accordion("Ver Prompt Final Montado e Enviado à IA", open=False):
-                            final_prompt_preview = gr.Textbox(
-                                label="Prompt final (já traduzido + triggers + tags)",
-                                lines=5,
-                                interactive=False,
-                            )
-
-                    # Coluna direita: Galeria e Ações Rápidas
+                    # Coluna direita: Galeria + Status + Logs em Tempo Real
                     with gr.Column(scale=5):
                         gallery = gr.Gallery(
                             label="Galeria em Tempo Real (clique numa imagem para selecionar)",
                             columns=2,
-                            height=510,
+                            height=460,
                         )
                         with gr.Row():
                             selected_seed_box = gr.Number(
                                 value=-1, precision=0, label="Seed selecionada", interactive=False
                             )
-                            use_seed_btn = gr.Button("Fixar esta Seed")
+                            use_seed_btn = gr.Button("Fixar Seed")
                             send_edit_btn = gr.Button("Enviar p/ Editar")
-                            zip_btn = gr.Button("Baixar ZIP")
+                            zip_btn = gr.Button("Baixar Lote .ZIP")
                         zip_file = gr.File(label="Download do Lote (.ZIP)", visible=True)
-                        status_box = gr.Textbox(label="Status", lines=3, interactive=False)
+                        status_box = gr.Textbox(label="Status da Geração", lines=2, interactive=False)
+                        live_log_box = gr.Textbox(
+                            label="Log em Tempo Real (Downloads, LoRA/PEFT, Tradução, Tokens e Avisos)",
+                            value=get_recent_logs(),
+                            lines=6,
+                            interactive=False,
+                        )
+                        with gr.Row():
+                            refresh_log_btn = gr.Button("Atualizar Log", size="sm")
+                            clear_log_btn = gr.Button("Limpar Log", size="sm")
 
             # ==================== ABA 2: EDITAR & INPAINT ====================
             with gr.Tab("2. Editar & Inpaint"):
@@ -410,7 +485,7 @@ def build_ui() -> gr.Blocks:
             with gr.Tab("4. Multi-Sujeito"):
                 gr.Markdown(
                     "Separa dois elementos paralelos (ex.: **Pessoa detalhada + Carro detalhado**) em zonas isoladas "
-                    "para evitar que cores e atributos de um vazem para o outro."
+                    "para evitar vazamento de características entre os sujeitos."
                 )
                 with gr.Row():
                     with gr.Column(scale=1):
@@ -455,18 +530,18 @@ def build_ui() -> gr.Blocks:
                         )
                         multi_status = gr.Textbox(label="Log Multi-Sujeito", lines=4, interactive=False)
 
-            # ==================== ABA 5: BIBLIOTECA (MODELOS, LORAS & PRESETS) ====================
+            # ==================== ABA 5: BIBLIOTECA (MODELOS, LORAS & COMPATIBILIDADE) ====================
             with gr.Tab("5. Biblioteca (Modelos & LoRAs)"):
                 gr.Markdown(
-                    "Cadastre seus links do **Civitai**, **Hugging Face** ou caminhos locais uma única vez. "
-                    "Eles ficam disponíveis nos menus de troca rápida da **Aba 1** e podem ser exportados em `.json` para reutilizar em sessões futuras."
+                    "Cadastre seus links do **Civitai (.com ou .red)**, **Hugging Face** ou arquivos locais uma única vez. "
+                    "A matriz à direita mostra a família de cada LoRA e com quais Checkpoints ele combina melhor."
                 )
                 with gr.Row():
                     with gr.Column(scale=1):
                         gr.Markdown("### + Salvar Checkpoint Base (6 GB)")
-                        new_ckpt_name = gr.Textbox(label="Apelido", placeholder="Ex.: WAI Illustrious Anime")
+                        new_ckpt_name = gr.Textbox(label="Apelido", placeholder="Ex.: Pony Diffusion V6 XL / WAI Illustrious")
                         new_ckpt_src = gr.Textbox(
-                            label="URL Civitai/HF ou caminho .safetensors",
+                            label="URL Civitai (.com/.red), HF ou caminho .safetensors",
                             placeholder="https://civitai.com/api/download/models/...",
                         )
                         with gr.Row():
@@ -480,24 +555,30 @@ def build_ui() -> gr.Blocks:
 
                         gr.Markdown("---")
                         gr.Markdown("### + Salvar LoRA (20 MB – 600 MB)")
-                        new_lora_name = gr.Textbox(label="Apelido do LoRA", placeholder="Ex.: Estilo Pixar 3D / Personagem X")
+                        new_lora_name = gr.Textbox(label="Apelido do LoRA", placeholder="Ex.: Teen Titans / Estilo Pixar")
                         new_lora_src = gr.Textbox(
-                            label="URL Civitai/HF ou caminho .safetensors",
+                            label="URL Civitai (.com/.red), HF ou caminho .safetensors",
                             placeholder="https://civitai.com/api/download/models/...",
                         )
                         with gr.Row():
                             new_lora_w = gr.Slider(0.1, 1.5, value=0.85, step=0.05, label="Peso Padrão")
-                            new_lora_validate = gr.Checkbox(
-                                value=True, label="Baixar, validar e extrair Trigger Words agora"
+                            new_lora_family = gr.Dropdown(
+                                choices=LORA_FAMILY_CHOICES,
+                                value="Auto (detectar do arquivo)",
+                                label="Família do LoRA",
                             )
+                        new_lora_validate = gr.Checkbox(
+                            value=True, label="Baixar, detectar família e extrair Trigger Words agora"
+                        )
                         new_lora_triggers = gr.Textbox(
-                            label="Trigger Words (opcional — preenchido automaticamente se existir no arquivo)",
-                            placeholder="Ex.: pixar_style, 3d_render",
+                            label="Trigger Words (opcional — deixe vazio em LoRAs com vários personagens)",
+                            placeholder="Ex.: raventt, purple cape",
                         )
                         add_lora_btn = gr.Button("Salvar LoRA na Biblioteca", variant="primary")
 
                     with gr.Column(scale=1):
                         lib_summary = gr.Markdown(LIBRARY.get_summary_markdown())
+                        reclassify_btn = gr.Button("Detectar / Re-classificar Família dos LoRAs Salvos")
                         lib_status = gr.Textbox(label="Retorno da Biblioteca", lines=3, interactive=False)
 
                         gr.Markdown("### Remover da Biblioteca")
@@ -519,16 +600,22 @@ def build_ui() -> gr.Blocks:
                             new_pos_name = gr.Textbox(label="Nome do Preset", placeholder="Ex.: Minha Config Foto Rua")
                             save_pos_btn = gr.Button("Salvar Caixa 4 Atual como Preset")
 
-                        gr.Markdown("### Backup Portátil da Biblioteca (.JSON)")
+                        gr.Markdown("### Backup Portátil (Download Direto em 1 Clique)")
                         with gr.Row():
-                            export_lib_btn = gr.Button("Exportar Biblioteca (.JSON)")
-                            import_lib_file = gr.File(label="Importar Biblioteca (.JSON)", file_types=[".json"])
-                        export_lib_out = gr.File(label="Download do Backup (.JSON)")
+                            export_lib_btn = gr.DownloadButton(
+                                label="Baixar Backup da Biblioteca (.ZIP)",
+                                value=initial_backup_zip,
+                                variant="primary",
+                            )
+                            import_lib_file = gr.File(
+                                label="Importar Backup (.ZIP ou .JSON)",
+                                file_types=[".zip", ".json"],
+                            )
 
             # ==================== ABA 6: AJUSTES AVANÇADOS & SISTEMA ====================
             with gr.Tab("6. Ajustes Avançados & Sistema"):
                 gr.Markdown(
-                    "Controles técnicos de inferência e manutenção. "
+                    "Controles técnicos de inferência, chaves de API (.com e .red) e manutenção. "
                     "Para usar Steps/CFG/Sampler manuais na Aba 1, selecione **Manual (usar Aba 6)** em Qualidade."
                 )
                 with gr.Row():
@@ -565,15 +652,16 @@ def build_ui() -> gr.Blocks:
                             img_format = gr.Radio(["PNG", "JPEG", "WEBP"], value="PNG", label="Formato de Saída")
                             img_quality = gr.Slider(70, 100, value=95, step=1, label="Qualidade JPG/WEBP")
                         use_offload = gr.Checkbox(
-                            value=False, label="Economizar VRAM (CPU Offload — ative se der OOM)"
+                            value=ENGINE.recommended_offload,
+                            label=offload_label,
                         )
 
                     with gr.Column(scale=1):
                         gr.Markdown("### Telemetria, Segurança e Manutenção")
                         sys_status = gr.Textbox(
-                            label="Telemetria (GPU / VRAM / PEFT / Disco)",
+                            label="Telemetria (GPU / VRAM / VAE / PEFT / Disco / Tokens)",
                             value=ENGINE.get_status_text(),
-                            lines=8,
+                            lines=9,
                             interactive=False,
                         )
                         with gr.Row():
@@ -581,14 +669,19 @@ def build_ui() -> gr.Blocks:
                             clear_vram_btn = gr.Button("Limpar VRAM", variant="stop")
                             clear_disk_btn = gr.Button("Limpar Cache Disco")
 
-                        gr.Markdown("### Autenticação Civitai (Sessão Atual)")
+                        gr.Markdown("### Autenticação Civitai (.com e .red — roteamento automático por domínio)")
                         with gr.Row():
                             civitai_token_in = gr.Textbox(
-                                label="API Key Civitai (opcional se já está em Colab Secrets)",
-                                placeholder="Cole sua chave API aqui (fica apenas na RAM)",
+                                label="API Key civitai.com (Secret: CIVITAI_TOKEN)",
+                                placeholder="Cole a chave .com (fica apenas na RAM)",
                                 type="password",
                             )
-                            apply_token_btn = gr.Button("Aplicar Token")
+                            civitai_red_token_in = gr.Textbox(
+                                label="API Key civitai.red (Secret: CIVITAI_RED_TOKEN)",
+                                placeholder="Cole a chave .red (fica apenas na RAM)",
+                                type="password",
+                            )
+                        apply_token_btn = gr.Button("Aplicar Chaves Civitai (.com / .red)")
 
                         gr.Markdown("### Pré-carregamento & Google Drive")
                         with gr.Row():
@@ -603,10 +696,15 @@ def build_ui() -> gr.Blocks:
             inputs=[quality_profile],
             outputs=[manual_accel, manual_sampler, manual_steps, manual_cfg, manual_face_fix],
         )
+        ckpt_dd.change(
+            fn=on_ckpt_change_only,
+            inputs=[ckpt_dd, lora_dd],
+            outputs=[compat_banner_md],
+        )
         lora_dd.change(
-            fn=on_lora_dropdown_change,
-            inputs=[lora_dd],
-            outputs=[lora_weight_slider, lora_hint_md],
+            fn=on_model_or_lora_change,
+            inputs=[ckpt_dd, lora_dd],
+            outputs=[lora_weight_slider, lora_hint_md, compat_banner_md],
         )
         pos_preset_dd.change(
             fn=on_positive_preset_select,
@@ -620,19 +718,35 @@ def build_ui() -> gr.Blocks:
         )
         clear_tech_btn.click(fn=lambda: "", outputs=[positive_tech_prompt])
 
+        preview_prompt_btn.click(
+            fn=build_preview_prompt,
+            inputs=[
+                ckpt_dd, lora_dd, character_prompt, scene_action_prompt,
+                environment_prompt, positive_tech_prompt, translate_pt, auto_triggers,
+                style_assist, negative_base, anatomy_boost, use_family_tags,
+            ],
+            outputs=[edited_pos_prompt, edited_neg_prompt, token_info_md, live_log_box],
+        )
+
         gen_btn.click(
             fn=run_txt2img,
             inputs=[
                 ckpt_dd, lora_dd, lora_weight_slider, quality_profile, res_choice, num_images,
                 character_prompt, scene_action_prompt, environment_prompt, positive_tech_prompt,
                 translate_pt, auto_triggers, style_assist,
+                use_edited_final, edited_pos_prompt, edited_neg_prompt,
                 manual_accel, manual_sampler, manual_steps, manual_cfg, seed_in,
                 negative_base, anatomy_boost, use_family_tags, custom_w, custom_h,
                 manual_face_fix, face_strength, img_format, img_quality, use_offload,
             ],
-            outputs=[gallery, status_box, batch_state, final_prompt_preview],
+            outputs=[
+                gallery, status_box, batch_state,
+                edited_pos_prompt, edited_neg_prompt, token_info_md, live_log_box,
+            ],
         )
-        stop_btn.click(fn=stop_batch, outputs=[status_box])
+        stop_btn.click(fn=stop_batch, outputs=[status_box, live_log_box])
+        refresh_log_btn.click(fn=get_recent_logs, outputs=[live_log_box])
+        clear_log_btn.click(fn=clear_ui_logs, outputs=[live_log_box])
 
         gallery.select(
             fn=on_gallery_select,
@@ -681,68 +795,80 @@ def build_ui() -> gr.Blocks:
         )
 
         # Eventos da Aba 5 (Biblioteca)
-        lib_common_out = [ckpt_dd, rem_ckpt_dd, lora_dd, rem_lora_dd, pos_preset_dd, lib_summary]
+        lib_common_out = [
+            ckpt_dd, rem_ckpt_dd, lora_dd, rem_lora_dd, pos_preset_dd, export_lib_btn, lib_summary
+        ]
         add_ckpt_btn.click(
             fn=handle_add_checkpoint,
-            inputs=[new_ckpt_name, new_ckpt_src, new_ckpt_family, new_ckpt_validate],
-            outputs=lib_common_out + [new_ckpt_name, new_ckpt_src, lib_status],
+            inputs=[new_ckpt_name, new_ckpt_src, new_ckpt_family, new_ckpt_validate, lora_dd],
+            outputs=lib_common_out + [compat_banner_md, new_ckpt_name, new_ckpt_src, lib_status],
         )
         add_lora_btn.click(
             fn=handle_add_lora,
-            inputs=[new_lora_name, new_lora_src, new_lora_w, new_lora_triggers, new_lora_validate],
-            outputs=lib_common_out + [lora_weight_slider, lora_hint_md, new_lora_name, new_lora_src, new_lora_triggers, lib_status],
+            inputs=[
+                new_lora_name, new_lora_src, new_lora_w, new_lora_triggers,
+                new_lora_family, new_lora_validate, ckpt_dd,
+            ],
+            outputs=lib_common_out + [
+                lora_weight_slider, lora_hint_md, compat_banner_md,
+                new_lora_name, new_lora_src, new_lora_triggers, lib_status,
+            ],
+        )
+        reclassify_btn.click(
+            fn=handle_reclassify_loras,
+            inputs=[ckpt_dd, lora_dd],
+            outputs=lib_common_out + [compat_banner_md, lib_status],
         )
         rem_ckpt_btn.click(
             fn=handle_remove_checkpoint,
-            inputs=[rem_ckpt_dd],
-            outputs=lib_common_out + [lib_status],
+            inputs=[rem_ckpt_dd, lora_dd],
+            outputs=lib_common_out + [compat_banner_md, lib_status],
         )
         rem_lora_btn.click(
             fn=handle_remove_lora,
-            inputs=[rem_lora_dd],
-            outputs=lib_common_out + [lora_weight_slider, lora_hint_md, lib_status],
+            inputs=[rem_lora_dd, ckpt_dd],
+            outputs=lib_common_out + [lora_weight_slider, lora_hint_md, compat_banner_md, lib_status],
         )
         save_pos_btn.click(
             fn=handle_save_positive_preset,
             inputs=[new_pos_name, positive_tech_prompt],
             outputs=lib_common_out + [new_pos_name, lib_status],
         )
-        export_lib_btn.click(fn=LIBRARY.export_backup_file, outputs=[export_lib_out])
         import_lib_file.change(
             fn=handle_import_library,
             inputs=[import_lib_file],
-            outputs=lib_common_out + [lib_status],
+            outputs=lib_common_out + [compat_banner_md, lib_status],
         )
 
         # Eventos da Aba 6 (Sistema)
         refresh_sys_btn.click(fn=ENGINE.get_status_text, outputs=[sys_status])
         clear_vram_btn.click(
-            fn=lambda: (ENGINE.unload_all(), ENGINE.get_status_text()),
-            outputs=[sys_msg, sys_status],
+            fn=lambda: (ENGINE.unload_all(), ENGINE.get_status_text(), get_recent_logs()),
+            outputs=[sys_msg, sys_status, live_log_box],
         )
         clear_disk_btn.click(
-            fn=lambda: (clear_disk_cache(), ENGINE.get_status_text()),
-            outputs=[sys_msg, sys_status],
+            fn=lambda: (clear_disk_cache(), ENGINE.get_status_text(), get_recent_logs()),
+            outputs=[sys_msg, sys_status, live_log_box],
         )
         apply_token_btn.click(
-            fn=apply_civitai_token,
-            inputs=[civitai_token_in],
-            outputs=[sys_status, sys_msg],
+            fn=apply_civitai_tokens,
+            inputs=[civitai_token_in, civitai_red_token_in],
+            outputs=[sys_status, sys_msg, live_log_box],
         )
         preload_face_btn.click(
             fn=lambda c, o: preload_ip_adapter("face", c, o),
             inputs=[ckpt_dd, use_offload],
-            outputs=[sys_status, sys_msg],
+            outputs=[sys_status, sys_msg, live_log_box],
         )
         preload_plus_btn.click(
             fn=lambda c, o: preload_ip_adapter("plus", c, o),
             inputs=[ckpt_dd, use_offload],
-            outputs=[sys_status, sys_msg],
+            outputs=[sys_status, sys_msg, live_log_box],
         )
         drive_toggle.change(
-            fn=lambda en: (ENGINE.set_drive_mode(en), ENGINE.get_status_text()),
+            fn=lambda en: (ENGINE.set_drive_mode(en), ENGINE.get_status_text(), get_recent_logs()),
             inputs=[drive_toggle],
-            outputs=[sys_msg, sys_status],
+            outputs=[sys_msg, sys_status, live_log_box],
         )
 
     return demo

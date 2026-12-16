@@ -1,6 +1,5 @@
 from typing import Callable, Dict, List, Optional, Tuple
 
-# Presets rápidos modulares (usados tanto para preencher as caixas quanto como assistente)
 STYLE_PRESETS: Dict[str, Tuple[str, str]] = {
     "Livre (sem estilo extra)": ("", ""),
     "Fotografia Realista 35mm": (
@@ -157,7 +156,6 @@ def compose_structured_prompt(
     if use_lora_triggers and (lora_triggers or "").strip():
         pos_parts.append(lora_triggers.strip())
 
-    # Ordem prioritaria SDXL: Sujeito -> Acao/Cena -> Cenario -> Detalhes Positivos/Tecnicos
     char_en = maybe_tr(character_text)
     scene_en = maybe_tr(scene_action_text)
     env_en = maybe_tr(environment_text)

@@ -4,6 +4,7 @@ import time
 import traceback
 from typing import Generator, Optional, Tuple
 
+import gradio as gr
 import torch
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -17,12 +18,14 @@ from studio_core import (
     composite_masked,
     create_zone_mask,
     detect_faces_boxes,
+    estimate_prompt_tokens,
     extract_editor_image_and_mask,
-    logger,
+    get_recent_logs,
     prepare_sdxl_image,
     save_output_image,
     snap64,
     translate_text_pt_en,
+    ui_log,
 )
 from studio_library import LIBRARY
 from studio_presets import compose_structured_prompt
@@ -51,7 +54,6 @@ def _resolve_profile_params(
         return "none", "dpmpp_2m_karras", 28, 5.5, False
     if quality_profile == "quality":
         return "none", "dpmpp_sde_karras", 38, 5.5, True
-    # Modo manual: respeita 100% os sliders da Aba 6
     eff_sampler = "euler_trailing" if manual_accel in ("lightning_4", "lightning_8") else manual_sampler
     eff_cfg = min(float(manual_cfg), 2.5) if manual_accel in ("lightning_4", "lightning_8") else float(manual_cfg)
     return manual_accel, eff_sampler, int(manual_steps), eff_cfg, bool(manual_face_fix)
@@ -83,6 +85,74 @@ def _prepare_model_and_lora(
     return pipe, ckpt, lora, lora_info_msg
 
 
+def _make_step_callback(
+    progress: Optional[gr.Progress],
+    img_idx: int,
+    total_imgs: int,
+    total_steps: int,
+    step_start_ts: float,
+    label: str = "Imagem",
+):
+    def _callback(pipe_ref, step_idx, timestep, callback_kwargs):
+        cur_step = step_idx + 1
+        elapsed = max(time.time() - step_start_ts, 0.01)
+        sec_per_it = elapsed / cur_step
+        rem_steps = max(total_steps - cur_step, 0)
+        eta = rem_steps * sec_per_it
+        frac = (img_idx + min(cur_step / max(total_steps, 1), 1.0)) / max(total_imgs, 1)
+        if progress is not None:
+            progress(
+                min(max(frac, 0.02), 0.99),
+                desc=f"{label} {img_idx + 1}/{total_imgs} — Passo {cur_step}/{total_steps} ({sec_per_it:.1f}s/it • ~{eta:.0f}s restantes)",
+            )
+        if STOP_EVENT.is_set():
+            pipe_ref._interrupt = True
+        return callback_kwargs
+
+    return _callback
+
+
+def build_preview_prompt(
+    ckpt_id,
+    lora_id,
+    character_prompt,
+    scene_action_prompt,
+    environment_prompt,
+    positive_tech_prompt,
+    translate_pt,
+    auto_triggers,
+    style_assist_key,
+    negative_base,
+    anatomy_boost,
+    use_family_tags,
+) -> Tuple[str, str, str, str]:
+    """Monta e traduz a prévia editável sem iniciar geração na GPU."""
+    ckpt = LIBRARY.get_checkpoint(ckpt_id)
+    lora = LIBRARY.get_lora(lora_id)
+    pos, neg = compose_structured_prompt(
+        character_text=character_prompt,
+        scene_action_text=scene_action_prompt,
+        environment_text=environment_prompt,
+        positive_tech_text=positive_tech_prompt,
+        negative_base=negative_base,
+        checkpoint_family=ckpt["family"],
+        lora_triggers=lora["trigger_words"] if lora else "",
+        use_lora_triggers=bool(auto_triggers),
+        use_family_tags=bool(use_family_tags),
+        translate_pt_en=bool(translate_pt),
+        translator_fn=translate_text_pt_en,
+        style_key=style_assist_key,
+        anatomy_boost=bool(anatomy_boost),
+        anatomy_boost_text=ANATOMY_NEGATIVE_BOOST,
+    )
+    stats = estimate_prompt_tokens(ENGINE.pipe, pos, neg)
+    badge = (
+        f"**Tokens:** Positivo `{stats['pos']}` | Negativo `{stats['neg']}` | "
+        f"`{stats['chunks']}` bloco(s) CLIP (máx. `{stats['max_tokens']}` tokens sem corte)"
+    )
+    return pos, neg, badge, get_recent_logs()
+
+
 def refine_faces_in_image(
     img: Image.Image,
     prompt: str,
@@ -92,7 +162,6 @@ def refine_faces_in_image(
     seed: int,
     face_strength: float = 0.38,
 ) -> Tuple[Image.Image, int]:
-    """ADetailer nativo: detecta rostos, recorta, re-renderiza em 768x768 e reintegra suavemente."""
     boxes = detect_faces_boxes(img)
     if not boxes:
         return img, 0
@@ -116,7 +185,6 @@ def refine_faces_in_image(
             continue
 
         crop = result.crop((x1, y1, x2, y2)).resize((768, 768), Image.LANCZOS)
-
         mask = Image.new("L", (768, 768), 0)
         draw = ImageDraw.Draw(mask)
         draw.ellipse((96, 96, 672, 672), fill=255)
@@ -158,6 +226,9 @@ def run_txt2img(
     translate_pt,
     auto_triggers,
     style_assist_key,
+    use_edited_final,
+    edited_pos_prompt,
+    edited_neg_prompt,
     # Controles tecnicos vindos da Aba 6
     manual_accel,
     manual_sampler,
@@ -174,88 +245,152 @@ def run_txt2img(
     img_format,
     img_quality,
     use_offload,
+    progress=gr.Progress(track_tqdm=False),
 ) -> Generator:
     STOP_EVENT.clear()
     gallery_items = []
     batch_meta = []
-    preview_txt = ""
+    final_prompt = (edited_pos_prompt or "").strip()
+    final_negative = (edited_neg_prompt or "").strip()
+    token_badge = ""
 
     try:
-        if not any(
-            (x or "").strip()
-            for x in (character_prompt, scene_action_prompt, environment_prompt, positive_tech_prompt)
-        ):
-            yield [], "Aviso: preencha ao menos uma das caixas de prompt antes de gerar.", [], ""
-            return
+        ckpt = LIBRARY.get_checkpoint(ckpt_id)
+        lora = LIBRARY.get_lora(lora_id)
+
+        if bool(use_edited_final) and final_prompt:
+            ui_log("Usando Prompt Final editado manualmente pelo usuário.")
+        else:
+            if not any(
+                (x or "").strip()
+                for x in (character_prompt, scene_action_prompt, environment_prompt, positive_tech_prompt)
+            ):
+                yield (
+                    [],
+                    "Aviso: preencha ao menos uma das caixas de prompt (ou ative o Prompt Final Editado).",
+                    [],
+                    final_prompt,
+                    final_negative,
+                    "",
+                    get_recent_logs(),
+                )
+                return
+
+            progress(0.02, desc="Montando e traduzindo prompt...")
+            final_prompt, final_negative = compose_structured_prompt(
+                character_text=character_prompt,
+                scene_action_text=scene_action_prompt,
+                environment_text=environment_prompt,
+                positive_tech_text=positive_tech_prompt,
+                negative_base=negative_base,
+                checkpoint_family=ckpt["family"],
+                lora_triggers=lora["trigger_words"] if lora else "",
+                use_lora_triggers=bool(auto_triggers),
+                use_family_tags=bool(use_family_tags),
+                translate_pt_en=bool(translate_pt),
+                translator_fn=translate_text_pt_en,
+                style_key=style_assist_key,
+                anatomy_boost=bool(anatomy_boost),
+                anatomy_boost_text=ANATOMY_NEGATIVE_BOOST,
+            )
 
         accel_mode, eff_sampler, eff_steps, eff_cfg, eff_face_fix = _resolve_profile_params(
             quality_profile, manual_accel, manual_sampler, manual_steps, manual_cfg, manual_face_fix
         )
-
-        ckpt = LIBRARY.get_checkpoint(ckpt_id)
-        lora = LIBRARY.get_lora(lora_id)
-
-        final_prompt, final_negative = compose_structured_prompt(
-            character_text=character_prompt,
-            scene_action_text=scene_action_prompt,
-            environment_text=environment_prompt,
-            positive_tech_text=positive_tech_prompt,
-            negative_base=negative_base,
-            checkpoint_family=ckpt["family"],
-            lora_triggers=lora["trigger_words"] if lora else "",
-            use_lora_triggers=bool(auto_triggers),
-            use_family_tags=bool(use_family_tags),
-            translate_pt_en=bool(translate_pt),
-            translator_fn=translate_text_pt_en,
-            style_key=style_assist_key,
-            anatomy_boost=bool(anatomy_boost),
-            anatomy_boost_text=ANATOMY_NEGATIVE_BOOST,
-        )
-        preview_txt = f"[POSITIVO FINAL]\n{final_prompt}\n\n[NEGATIVO FINAL]\n{final_negative}"
 
         if res_key == "custom":
             width, height = snap64(custom_w), snap64(custom_h)
         else:
             width, height = RESOLUTIONS.get(res_key, (1024, 1024))
 
-        yield [], f"Carregando {ckpt['name']} (perfil={quality_profile})...", [], preview_txt
+        progress(0.06, desc=f"Carregando {ckpt['name']}...")
+        yield (
+            [],
+            f"Preparando {ckpt['name']} (perfil={quality_profile})...",
+            [],
+            final_prompt,
+            final_negative,
+            token_badge,
+            get_recent_logs(),
+        )
 
         pipe, ckpt, lora, lora_msg = _prepare_model_and_lora(
             ckpt_id, lora_id, lora_weight, accel_mode, eff_sampler, bool(use_offload)
         )
 
+        stats = estimate_prompt_tokens(pipe, final_prompt, final_negative)
+        token_badge = (
+            f"**Tokens:** Positivo `{stats['pos']}` | Negativo `{stats['neg']}` | "
+            f"`{stats['chunks']}` bloco(s) CLIP (máx. `{stats['max_tokens']}` tokens sem corte)"
+        )
+
+        progress(0.12, desc=f"Codificando prompt ({stats['pos']} tokens / {stats['chunks']} bloco(s))...")
         seed_val = int(seed) if seed is not None else -1
         base_seed = seed_val if seed_val >= 0 else random.randint(0, 2**31 - 1)
         total = int(num_images)
         p_kwargs = build_prompt_kwargs(pipe, final_prompt, final_negative, eff_cfg)
         t_start = time.time()
 
+        yield (
+            gallery_items,
+            f"Iniciando geração ({total} imagem(ns), {eff_steps} passos, {width}x{height})...",
+            batch_meta,
+            final_prompt,
+            final_negative,
+            token_badge,
+            get_recent_logs(),
+        )
+
         for i in range(total):
             if STOP_EVENT.is_set():
+                ui_log(f"Lote interrompido pelo usuário após {len(gallery_items)}/{total} imagens.")
                 yield (
                     gallery_items,
                     f"Lote interrompido após {len(gallery_items)}/{total} imagens.",
                     batch_meta,
-                    preview_txt,
+                    final_prompt,
+                    final_negative,
+                    token_badge,
+                    get_recent_logs(),
                 )
                 return
 
             cur_seed = base_seed + i
             t_img = time.time()
             gen = torch.Generator(device="cuda").manual_seed(cur_seed)
+            pipe._interrupt = False
+            step_cb = _make_step_callback(progress, i, total, eff_steps, t_img, label="Imagem")
 
             with torch.inference_mode():
-                img = pipe(
+                out_pipe = pipe(
                     width=width,
                     height=height,
                     num_inference_steps=eff_steps,
                     guidance_scale=eff_cfg,
                     generator=gen,
+                    callback_on_step_end=step_cb,
+                    callback_on_step_end_tensor_inputs=[],
                     **p_kwargs,
-                ).images[0]
+                )
+
+            if STOP_EVENT.is_set() or getattr(pipe, "_interrupt", False):
+                ui_log("Geração interrompida no meio dos passos pelo usuário.")
+                yield (
+                    gallery_items,
+                    f"Interrompido durante a imagem {i + 1}/{total}.",
+                    batch_meta,
+                    final_prompt,
+                    final_negative,
+                    token_badge,
+                    get_recent_logs(),
+                )
+                return
+
+            img = out_pipe.images[0]
 
             faces_fixed = 0
             if eff_face_fix:
+                progress((i + 0.96) / total, desc=f"Refinando rostos na imagem {i + 1}/{total}...")
                 img, faces_fixed = refine_faces_in_image(
                     img, final_prompt, final_negative, eff_steps, eff_cfg, cur_seed, float(face_strength)
                 )
@@ -263,11 +398,14 @@ def run_txt2img(
             meta = {
                 "mode": "txt2img",
                 "checkpoint": ckpt["name"],
+                "checkpoint_family": ckpt["family"],
                 "checkpoint_source": ckpt["source"],
                 "lora": lora["name"] if lora else "Nenhum",
+                "lora_family": lora.get("family", "") if lora else "",
                 "lora_weight": float(lora_weight) if lora else 0.0,
                 "peft_layers": ENGINE.active_peft_layers,
                 "profile": quality_profile,
+                "edited_final_override": bool(use_edited_final),
                 "prompt_parts": {
                     "character": character_prompt,
                     "scene_action": scene_action_prompt,
@@ -276,6 +414,7 @@ def run_txt2img(
                 },
                 "final_prompt": final_prompt,
                 "final_negative": final_negative,
+                "tokens": stats,
                 "width": width,
                 "height": height,
                 "steps": eff_steps,
@@ -286,27 +425,54 @@ def run_txt2img(
             path = save_output_image(
                 img, ENGINE.output_dir, f"img_{int(time.time())}", cur_seed, img_format, int(img_quality), meta
             )
-            caption = f"Seed: {cur_seed} | {time.time() - t_img:.1f}s" + (
+            elapsed_img = time.time() - t_img
+            caption = f"Seed: {cur_seed} | {elapsed_img:.1f}s" + (
                 f" | Rostos: {faces_fixed}" if faces_fixed else ""
             )
             gallery_items.append((path, caption))
             batch_meta.append({"path": path, "seed": cur_seed})
 
             status = (
-                f"Gerada {i + 1}/{total} ({time.time() - t_start:.1f}s) | Seed: {cur_seed} | "
+                f"Gerada {i + 1}/{total} ({time.time() - t_start:.1f}s total) | Seed: {cur_seed} | "
                 f"{width}x{height} | {lora_msg}"
             )
-            yield gallery_items, status, batch_meta, preview_txt
+            ui_log(f"Imagem {i + 1}/{total} concluída em {elapsed_img:.1f}s (seed {cur_seed}).")
+            yield (
+                gallery_items,
+                status,
+                batch_meta,
+                final_prompt,
+                final_negative,
+                token_badge,
+                get_recent_logs(),
+            )
 
-        logger.info("Txt2Img concluído: %d imagens em %.1fs", len(gallery_items), time.time() - t_start)
+        progress(1.0, desc="Concluído!")
 
     except torch.cuda.OutOfMemoryError:
         ENGINE.unload_all()
-        yield gallery_items, "ERRO DE VRAM (OOM): Ative 'Economizar VRAM (CPU Offload)' na Aba 6 e tente novamente.", batch_meta, preview_txt
+        ui_log("ERRO DE VRAM (OOM) — modelos descarregados.", "ERROR")
+        yield (
+            gallery_items,
+            "ERRO DE VRAM (OOM): Ative 'Economizar VRAM (CPU Offload)' na Aba 6 e tente novamente.",
+            batch_meta,
+            final_prompt,
+            final_negative,
+            token_badge,
+            get_recent_logs(),
+        )
     except Exception as exc:
         tb = traceback.format_exc()
-        logger.error("Erro Txt2Img: %s\n%s", exc, tb)
-        yield gallery_items, f"ERRO: {type(exc).__name__}: {exc}\n\n{tb[-800:]}", batch_meta, preview_txt
+        ui_log(f"ERRO Txt2Img: {type(exc).__name__}: {exc}", "ERROR")
+        yield (
+            gallery_items,
+            f"ERRO: {type(exc).__name__}: {exc}\n\n{tb[-700:]}",
+            batch_meta,
+            final_prompt,
+            final_negative,
+            token_badge,
+            get_recent_logs(),
+        )
     finally:
         torch.cuda.empty_cache()
 
@@ -322,7 +488,6 @@ def run_edit_inpaint(
     strength,
     mask_blur,
     face_fix,
-    # Controles tecnicos Aba 6
     manual_accel,
     manual_sampler,
     manual_steps,
@@ -333,6 +498,7 @@ def run_edit_inpaint(
     img_format,
     img_quality,
     use_offload,
+    progress=gr.Progress(track_tqdm=False),
 ):
     try:
         base_img, mask_img = extract_editor_image_and_mask(editor_val)
@@ -343,6 +509,7 @@ def run_edit_inpaint(
         if edit_mode == "inpaint" and mask_img is None:
             return [], "Modo Inpaint selecionado, mas nenhuma área foi pintada com o pincel."
 
+        progress(0.05, desc="Preparando modelo para edição...")
         eff_sampler = "euler_trailing" if manual_accel in ("lightning_4", "lightning_8") else manual_sampler
         eff_cfg = min(float(manual_cfg), 2.5) if manual_accel in ("lightning_4", "lightning_8") else float(manual_cfg)
         prompt_en = translate_text_pt_en(prompt) if translate_pt else prompt.strip()
@@ -358,7 +525,9 @@ def run_edit_inpaint(
         cur_seed = seed_val if seed_val >= 0 else random.randint(0, 2**31 - 1)
         gen = torch.Generator(device="cuda").manual_seed(cur_seed)
         eff_steps = _safe_inpaint_steps(int(manual_steps), float(strength))
+        real_steps = max(int(eff_steps * float(strength)), 1)
         t0 = time.time()
+        step_cb = _make_step_callback(progress, 0, 1, real_steps, t0, label="Edição")
 
         if edit_mode == "inpaint":
             sub_pipe = ENGINE.get_inpaint_pipe()
@@ -379,6 +548,8 @@ def run_edit_inpaint(
                     num_inference_steps=eff_steps,
                     guidance_scale=eff_cfg,
                     generator=gen,
+                    callback_on_step_end=step_cb,
+                    callback_on_step_end_tensor_inputs=[],
                     **p_kwargs,
                 ).images[0]
             out = composite_masked(base_prepared, out, mask_resized, blur_px=max(int(mask_blur) // 2, 4))
@@ -392,11 +563,14 @@ def run_edit_inpaint(
                     num_inference_steps=eff_steps,
                     guidance_scale=eff_cfg,
                     generator=gen,
+                    callback_on_step_end=step_cb,
+                    callback_on_step_end_tensor_inputs=[],
                     **p_kwargs,
                 ).images[0]
 
         faces_fixed = 0
         if face_fix:
+            progress(0.95, desc="Refinando rostos...")
             out, faces_fixed = refine_faces_in_image(out, prompt_en, neg_final, int(manual_steps), eff_cfg, cur_seed)
 
         meta = {
@@ -410,6 +584,7 @@ def run_edit_inpaint(
         path = save_output_image(
             out, ENGINE.output_dir, f"edit_{int(time.time())}", cur_seed, img_format, int(img_quality), meta
         )
+        progress(1.0, desc="Edição concluída!")
         status = f"Edição ({edit_mode}) em {time.time() - t0:.1f}s | Seed: {cur_seed} | {lora_msg}"
         if faces_fixed:
             status += f" | Rostos: {faces_fixed}"
@@ -417,8 +592,8 @@ def run_edit_inpaint(
 
     except Exception as exc:
         tb = traceback.format_exc()
-        logger.error("Erro Edit/Inpaint: %s\n%s", exc, tb)
-        return [], f"ERRO: {type(exc).__name__}: {exc}\n\n{tb[-800:]}"
+        ui_log(f"ERRO Edit/Inpaint: {type(exc).__name__}: {exc}", "ERROR")
+        return [], f"ERRO: {type(exc).__name__}: {exc}\n\n{tb[-700:]}"
     finally:
         torch.cuda.empty_cache()
 
@@ -436,7 +611,6 @@ def run_ip_adapter_generation(
     prompt,
     translate_pt,
     res_key,
-    # Controles Aba 6
     manual_accel,
     manual_sampler,
     manual_steps,
@@ -447,6 +621,7 @@ def run_ip_adapter_generation(
     img_format,
     img_quality,
     use_offload,
+    progress=gr.Progress(track_tqdm=False),
 ):
     try:
         if ref_image is None:
@@ -454,6 +629,7 @@ def run_ip_adapter_generation(
         if not prompt or not prompt.strip():
             return [], "Digite o prompt da cena desejada."
 
+        progress(0.05, desc="Carregando modelo + IP-Adapter...")
         eff_sampler = "euler_trailing" if manual_accel in ("lightning_4", "lightning_8") else manual_sampler
         eff_cfg = min(float(manual_cfg), 2.5) if manual_accel in ("lightning_4", "lightning_8") else float(manual_cfg)
         prompt_en = translate_text_pt_en(prompt) if translate_pt else prompt.strip()
@@ -482,6 +658,7 @@ def run_ip_adapter_generation(
             m_res = target_mask.resize((w, h), Image.LANCZOS)
             m_blur = m_res.filter(ImageFilter.GaussianBlur(radius=12))
             eff_steps = _safe_inpaint_steps(int(manual_steps), float(target_strength))
+            step_cb = _make_step_callback(progress, 0, 1, max(int(eff_steps * float(target_strength)), 1), t0, label="Ref")
             p_kwargs = build_prompt_kwargs(sub_pipe, prompt_en, neg_final, eff_cfg)
             with torch.inference_mode():
                 out = sub_pipe(
@@ -494,6 +671,8 @@ def run_ip_adapter_generation(
                     num_inference_steps=eff_steps,
                     guidance_scale=eff_cfg,
                     generator=gen,
+                    callback_on_step_end=step_cb,
+                    callback_on_step_end_tensor_inputs=[],
                     **p_kwargs,
                 ).images[0]
             out = composite_masked(bg_prep, out, m_res, blur_px=8)
@@ -503,6 +682,7 @@ def run_ip_adapter_generation(
             bg_prep = prepare_sdxl_image(target_bg, max_side=1024)
             w, h = bg_prep.size
             eff_steps = _safe_inpaint_steps(int(manual_steps), float(target_strength))
+            step_cb = _make_step_callback(progress, 0, 1, max(int(eff_steps * float(target_strength)), 1), t0, label="Ref")
             p_kwargs = build_prompt_kwargs(sub_pipe, prompt_en, neg_final, eff_cfg)
             with torch.inference_mode():
                 out = sub_pipe(
@@ -512,11 +692,14 @@ def run_ip_adapter_generation(
                     num_inference_steps=eff_steps,
                     guidance_scale=eff_cfg,
                     generator=gen,
+                    callback_on_step_end=step_cb,
+                    callback_on_step_end_tensor_inputs=[],
                     **p_kwargs,
                 ).images[0]
             mode_label = f"Img2Img + IP-Adapter ({ref_mode})"
         else:
             w, h = RESOLUTIONS.get(res_key, (1024, 1024))
+            step_cb = _make_step_callback(progress, 0, 1, int(manual_steps), t0, label="Ref")
             p_kwargs = build_prompt_kwargs(pipe, prompt_en, neg_final, eff_cfg)
             with torch.inference_mode():
                 out = pipe(
@@ -526,6 +709,8 @@ def run_ip_adapter_generation(
                     num_inference_steps=int(manual_steps),
                     guidance_scale=eff_cfg,
                     generator=gen,
+                    callback_on_step_end=step_cb,
+                    callback_on_step_end_tensor_inputs=[],
                     **p_kwargs,
                 ).images[0]
             mode_label = f"Nova Cena + IP-Adapter ({ref_mode})"
@@ -540,14 +725,15 @@ def run_ip_adapter_generation(
         path = save_output_image(
             out, ENGINE.output_dir, f"ref_{int(time.time())}", cur_seed, img_format, int(img_quality), meta
         )
+        progress(1.0, desc="Concluído!")
         return [(path, f"{mode_label} | Seed: {cur_seed}")], (
             f"{mode_label} concluído em {time.time() - t0:.1f}s | Seed: {cur_seed} | Fidelidade: {ip_scale}"
         )
 
     except Exception as exc:
         tb = traceback.format_exc()
-        logger.error("Erro IP-Adapter: %s\n%s", exc, tb)
-        return [], f"ERRO: {type(exc).__name__}: {exc}\n\n{tb[-800:]}"
+        ui_log(f"ERRO IP-Adapter: {type(exc).__name__}: {exc}", "ERROR")
+        return [], f"ERRO: {type(exc).__name__}: {exc}\n\n{tb[-700:]}"
     finally:
         torch.cuda.empty_cache()
 
@@ -564,7 +750,6 @@ def run_multi_subject_composer(
     ckpt_id,
     lora_id,
     lora_weight,
-    # Controles Aba 6
     manual_accel,
     manual_sampler,
     manual_steps,
@@ -575,6 +760,7 @@ def run_multi_subject_composer(
     img_format,
     img_quality,
     use_offload,
+    progress=gr.Progress(track_tqdm=False),
 ) -> Generator:
     results = []
     try:
@@ -595,6 +781,7 @@ def run_multi_subject_composer(
         cur_seed = seed_val if seed_val >= 0 else random.randint(0, 2**31 - 1)
         t0 = time.time()
 
+        progress(0.05, desc="Etapa 1/3: Gerando base unificada...")
         yield [], "Etapa 1/3: Gerando layout base unificado..."
 
         pipe, ckpt, _, _ = _prepare_model_and_lora(
@@ -610,6 +797,7 @@ def run_multi_subject_composer(
         base_prompt = f"{sc_en}, {pos_hint}" if sc_en else pos_hint
         p_base = build_prompt_kwargs(pipe, base_prompt, neg_final, eff_cfg)
         gen = torch.Generator(device="cuda").manual_seed(cur_seed)
+        cb1 = _make_step_callback(progress, 0, 3, int(manual_steps), time.time(), label="Etapa")
 
         with torch.inference_mode():
             base_img = pipe(
@@ -618,6 +806,8 @@ def run_multi_subject_composer(
                 num_inference_steps=int(manual_steps),
                 guidance_scale=eff_cfg,
                 generator=gen,
+                callback_on_step_end=cb1,
+                callback_on_step_end_tensor_inputs=[],
                 **p_base,
             ).images[0]
 
@@ -626,10 +816,12 @@ def run_multi_subject_composer(
 
         inpaint_pipe = ENGINE.get_inpaint_pipe()
         eff_inpaint_steps = _safe_inpaint_steps(int(manual_steps), float(zone_strength))
+        real_inpaint_steps = max(int(eff_inpaint_steps * float(zone_strength)), 1)
 
         mask_a = create_zone_mask(w, h, layout_mode, "A")
         prompt_a = f"{sa_en}, {sc_en}" if sc_en else sa_en
         p_a = build_prompt_kwargs(inpaint_pipe, prompt_a, neg_final, eff_cfg)
+        cb2 = _make_step_callback(progress, 1, 3, real_inpaint_steps, time.time(), label="Etapa")
         with torch.inference_mode():
             img_a = inpaint_pipe(
                 image=base_img,
@@ -640,6 +832,8 @@ def run_multi_subject_composer(
                 num_inference_steps=eff_inpaint_steps,
                 guidance_scale=eff_cfg,
                 generator=torch.Generator(device="cuda").manual_seed(cur_seed + 11),
+                callback_on_step_end=cb2,
+                callback_on_step_end_tensor_inputs=[],
                 **p_a,
             ).images[0]
         step_a_img = composite_masked(base_img, img_a, mask_a, blur_px=0)
@@ -649,6 +843,7 @@ def run_multi_subject_composer(
         mask_b = create_zone_mask(w, h, layout_mode, "B")
         prompt_b = f"{sb_en}, {sc_en}" if sc_en else sb_en
         p_b = build_prompt_kwargs(inpaint_pipe, prompt_b, neg_final, eff_cfg)
+        cb3 = _make_step_callback(progress, 2, 3, real_inpaint_steps, time.time(), label="Etapa")
         with torch.inference_mode():
             img_b = inpaint_pipe(
                 image=step_a_img,
@@ -659,12 +854,15 @@ def run_multi_subject_composer(
                 num_inference_steps=eff_inpaint_steps,
                 guidance_scale=eff_cfg,
                 generator=torch.Generator(device="cuda").manual_seed(cur_seed + 22),
+                callback_on_step_end=cb3,
+                callback_on_step_end_tensor_inputs=[],
                 **p_b,
             ).images[0]
         final_img = composite_masked(step_a_img, img_b, mask_b, blur_px=0)
 
         faces_fixed = 0
         if face_fix:
+            progress(0.96, desc="Refinando rostos...")
             final_img, faces_fixed = refine_faces_in_image(
                 final_img, f"{sa_en}, {sb_en}", neg_final, int(manual_steps), eff_cfg, cur_seed
             )
@@ -682,6 +880,7 @@ def run_multi_subject_composer(
             final_img, ENGINE.output_dir, f"multi_{int(time.time())}", cur_seed, img_format, int(img_quality), meta
         )
         results.append((path, f"3. Final Multi-Sujeito (Seed: {cur_seed})"))
+        progress(1.0, desc="Multi-Sujeito concluído!")
         status = f"Multi-Sujeito concluído em {time.time() - t0:.1f}s | Seed: {cur_seed}"
         if faces_fixed:
             status += f" | Rostos: {faces_fixed}"
@@ -689,7 +888,7 @@ def run_multi_subject_composer(
 
     except Exception as exc:
         tb = traceback.format_exc()
-        logger.error("Erro Multi-Sujeito: %s\n%s", exc, tb)
-        yield results, f"ERRO: {type(exc).__name__}: {exc}\n\n{tb[-800:]}"
+        ui_log(f"ERRO Multi-Sujeito: {type(exc).__name__}: {exc}", "ERROR")
+        yield results, f"ERRO: {type(exc).__name__}: {exc}\n\n{tb[-700:]}"
     finally:
         torch.cuda.empty_cache()

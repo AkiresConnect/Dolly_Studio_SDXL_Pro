@@ -1,3 +1,4 @@
+from collections import deque
 import gc
 import json
 import logging
@@ -6,6 +7,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -37,18 +39,55 @@ DRIVE_OUTPUT_DIR = "/content/drive/MyDrive/StudioSDXL_Outputs"
 CACHE_DIR = "/content/studio_cache"
 LORA_CACHE_DIR = os.path.join(CACHE_DIR, "loras")
 SDXL_BASE_REPO = "stabilityai/stable-diffusion-xl-base-1.0"
+MAX_PROMPT_CHUNKS = 8  # Ate 8 blocos x 75 tokens = 600 tokens uteis sem truncamento
 
 os.makedirs(DEFAULT_OUTPUT_DIR, exist_ok=True)
 os.makedirs(CACHE_DIR, exist_ok=True)
 os.makedirs(LORA_CACHE_DIR, exist_ok=True)
 
 LOG_PATH = os.path.join(DEFAULT_OUTPUT_DIR, "studio.log")
+UI_LOG_BUFFER: deque = deque(maxlen=120)
+_UI_LOG_LOCK = threading.Lock()
+
+
+class _MemoryLogHandler(logging.Handler):
+    def emit(self, record):
+        try:
+            ts = time.strftime("%H:%M:%S", time.localtime(record.created))
+            line = f"[{ts}] [{record.levelname}] {record.getMessage()}"
+            with _UI_LOG_LOCK:
+                UI_LOG_BUFFER.append(line)
+        except Exception:
+            pass
+
+
 logging.basicConfig(
     filename=LOG_PATH,
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 logger = logging.getLogger("studio_sdxl")
+if not any(isinstance(h, _MemoryLogHandler) for h in logger.handlers):
+    logger.addHandler(_MemoryLogHandler())
+
+
+def ui_log(message: str, level: str = "INFO"):
+    lvl = getattr(logging, level.upper(), logging.INFO)
+    logger.log(lvl, message)
+
+
+def get_recent_logs(max_lines: int = 35) -> str:
+    with _UI_LOG_LOCK:
+        lines = list(UI_LOG_BUFFER)[-max_lines:]
+    return "\n".join(lines) if lines else "Aguardando eventos..."
+
+
+def clear_ui_logs() -> str:
+    with _UI_LOG_LOCK:
+        UI_LOG_BUFFER.clear()
+    ui_log("Log em tempo real limpo.")
+    return get_recent_logs()
+
 
 STOP_EVENT = threading.Event()
 _TRANSLATION_CACHE: Dict[str, str] = {}
@@ -121,7 +160,7 @@ def check_cuda() -> Tuple[str, float, torch.dtype]:
 
 
 def translate_text_pt_en(text: str) -> str:
-    """Traduz texto livre PT -> EN sob demanda com cache em RAM e fallback seguro."""
+    """Traduz texto PT -> EN com source='pt' fixo (preserva tags ja em ingles), cache e aviso visivel."""
     clean = (text or "").strip()
     if not clean:
         return ""
@@ -130,48 +169,87 @@ def translate_text_pt_en(text: str) -> str:
     try:
         from deep_translator import GoogleTranslator
 
-        translated = GoogleTranslator(source="auto", target="en").translate(clean)
+        translated = GoogleTranslator(source="pt", target="en").translate(clean)
         result = (translated or clean).strip()
         _TRANSLATION_CACHE[clean] = result
+        if result.lower() != clean.lower():
+            ui_log(f"Tradutor PT->EN: '{clean[:45]}' -> '{result[:45]}'")
         return result
+    except ImportError:
+        ui_log(
+            "Tradutor indisponível: pacote 'deep-translator' não instalado. Reinicie o Launcher para instalar.",
+            "WARNING",
+        )
+        return clean
     except Exception as exc:
-        logger.warning("Falha na tradução automática (usando original): %s", exc)
+        ui_log(f"Falha na tradução PT->EN (mantido texto original): {exc}", "WARNING")
         return clean
 
 
 def _build_safe_cache_filename(url: str, default_ext: str = ".safetensors") -> str:
     parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    prefix = "red_" if "civitai.red" in host else ""
     base_part = os.path.basename(parsed.path.rstrip("/")) or "model_file"
     qs = parse_qs(parsed.query)
     file_id = qs.get("fileId", [None])[0]
     if file_id and not base_part.endswith(default_ext):
         base_part = f"{base_part}_file{file_id}"
-    safe_base = "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in base_part)
+    safe_base = "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in (prefix + base_part))
     if not safe_base.endswith(default_ext):
         safe_base += default_ext
     return safe_base
+
+
+def resolve_civitai_url_and_token(
+    url: str,
+    civitai_token: str = "",
+    civitai_red_token: str = "",
+) -> Tuple[str, str, str]:
+    """Roteia automaticamente a API key certa para civitai.com vs civitai.red."""
+    url_clean = url.strip()
+    host = (urlparse(url_clean).netloc or "").lower()
+    tok_com = (civitai_token or os.environ.get("CIVITAI_TOKEN", "")).strip()
+    tok_red = (civitai_red_token or os.environ.get("CIVITAI_RED_TOKEN", "")).strip()
+
+    if "civitai.red" in host:
+        chosen = tok_red or tok_com
+        secret_name = "CIVITAI_RED_TOKEN"
+        if "token=" not in url_clean and chosen:
+            sep = "&" if "?" in url_clean else "?"
+            url_clean = f"{url_clean}{sep}token={chosen}"
+        return url_clean, chosen, secret_name
+
+    if "civitai.com" in host:
+        chosen = tok_com
+        secret_name = "CIVITAI_TOKEN"
+        if "token=" not in url_clean and chosen:
+            sep = "&" if "?" in url_clean else "?"
+            url_clean = f"{url_clean}{sep}token={chosen}"
+        return url_clean, chosen, secret_name
+
+    return url_clean, "", ""
 
 
 def download_with_curl(
     url: str,
     dest_dir: str,
     civitai_token: str = "",
+    civitai_red_token: str = "",
     default_ext: str = ".safetensors",
 ) -> str:
-    """Baixa checkpoints ou LoRAs em streaming via curl, injetando token Civitai sem hardcode."""
-    url_clean = url.strip()
-    token = (civitai_token or os.environ.get("CIVITAI_TOKEN", "")).strip()
-
-    if "civitai.com" in url_clean and "token=" not in url_clean and token:
-        sep = "&" if "?" in url_clean else "?"
-        url_clean = f"{url_clean}{sep}token={token}"
+    """Baixa checkpoints ou LoRAs em streaming via curl, selecionando token .com ou .red automaticamente."""
+    url_final, used_token, secret_name = resolve_civitai_url_and_token(
+        url, civitai_token=civitai_token, civitai_red_token=civitai_red_token
+    )
 
     os.makedirs(dest_dir, exist_ok=True)
-    fname = _build_safe_cache_filename(url_clean, default_ext=default_ext)
+    fname = _build_safe_cache_filename(url_final, default_ext=default_ext)
     local_path = os.path.join(dest_dir, fname)
 
     if not os.path.exists(local_path):
-        logger.info("Baixando arquivo remoto para cache: %s", fname)
+        host = (urlparse(url_final).netloc or "").lower()
+        ui_log(f"Baixando arquivo remoto ({host or 'URL'}): {fname}")
         cmd = [
             "curl",
             "-fSL",
@@ -180,24 +258,33 @@ def download_with_curl(
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "-o",
             local_path,
-            url_clean,
+            url_final,
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             if os.path.exists(local_path):
                 os.remove(local_path)
             err_msg = res.stderr.strip()
-            if "civitai.com" in url_clean and not token:
+            if secret_name and not used_token:
                 raise RuntimeError(
-                    f"Falha no download do Civitai ({err_msg}). "
-                    "Configure o Secret 'CIVITAI_TOKEN' no Colab ou informe sua API Key na Aba 6."
+                    f"Falha no download ({err_msg}). "
+                    f"Configure o Secret '{secret_name}' no Colab ou informe sua chave na Aba 6."
+                )
+            if secret_name:
+                raise RuntimeError(
+                    f"Falha no download via {secret_name} ({err_msg}). "
+                    "Verifique se a API Key desse domínio está válida e com permissões liberadas."
                 )
             raise RuntimeError(f"Falha no download (curl): {err_msg}")
+        size_mb = os.path.getsize(local_path) / (1024 * 1024)
+        ui_log(f"Download concluído: {fname} ({size_mb:.1f} MB)")
+    else:
+        ui_log(f"Reaproveitando cache local: {fname}")
 
     if os.path.getsize(local_path) < 100_000:
         os.remove(local_path)
         raise ValueError(
-            "Arquivo baixado inválido (<100 KB). Verifique se o token do Civitai está correto, "
+            "Arquivo baixado inválido (<100 KB). Verifique se a API Key correta (.com ou .red) está configurada, "
             "se o modelo exige filtro adulto habilitado na conta ou se está em Acesso Antecipado."
         )
     return local_path
@@ -237,6 +324,35 @@ def _extract_top_tags_from_metadata(meta: Dict[str, str], limit: int = 8) -> Lis
     return tags[:limit]
 
 
+def infer_sdxl_family(base_model_hint: str, trigger_words: Optional[List[str]] = None, filename: str = "") -> str:
+    """Infere familia SDXL (Pony / Illustrious / NoobAI / SDXL 1.0) a partir dos metadados."""
+    combined = f"{base_model_hint or ''} {filename or ''}".lower()
+    tags_low = " ".join(trigger_words or []).lower()
+
+    if any(k in combined for k in ("pony", "autismmix", "pdxl", "tponynai")) or "score_9" in tags_low:
+        return "Pony"
+    if any(k in combined for k in ("noobai", "noob_ai", "noob-xl", "noobxl", "vpred_noob")):
+        return "NoobAI"
+    if any(k in combined for k in ("illustrious", "ilxl", "wai-nsfw", "wai_nsfw", "hassaku_xl_illustrious", "rouwei")):
+        return "Illustrious"
+    if any(
+        k in combined
+        for k in (
+            "sd_xl_base",
+            "sdxl",
+            "juggernaut",
+            "realvis",
+            "animagine",
+            "dreamshaperxl",
+            "protovision",
+            "copax",
+            "stable-diffusion-xl",
+        )
+    ):
+        return "SDXL 1.0"
+    return "Não identificada"
+
+
 def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
     """Inspeciona cabeçalho de um arquivo .safetensors sem carregar pesos na RAM/VRAM."""
     info: Dict[str, Any] = {
@@ -244,6 +360,7 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
         "size_mb": round(os.path.getsize(file_path) / (1024 * 1024), 1),
         "kind": "unknown",
         "compatible_sdxl": False,
+        "family": "Não identificada",
         "has_clip_l": False,
         "has_clip_g": False,
         "has_vae": False,
@@ -267,11 +384,14 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
         or ""
     )
     info["trigger_words"] = _extract_top_tags_from_metadata(meta)
+    info["family"] = infer_sdxl_family(
+        info["base_model_hint"], info["trigger_words"], os.path.basename(file_path)
+    )
 
     key_sample = keys[:400]
     joined = "\n".join(key_sample)
 
-    # Deteccao de arquiteturas incompativeis (FLUX, SD3, Z-Image/Lumina)
+    # Deteccao de arquiteturas incompativeis (FLUX, SD3, Z-Image/Lumina, Anima/DiT)
     is_flux_or_dit = any(
         k.startswith(("double_blocks.", "single_blocks.", "lora_transformer_", "transformer.single_transformer_blocks"))
         or ".double_blocks." in k
@@ -282,13 +402,10 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
     if is_flux_or_dit:
         info["kind"] = "incompatible_dit"
         info["compatible_sdxl"] = False
-        info["summary"] = "Arquitetura incompatível (FLUX / SD3 / Z-Image). Este estúdio suporta apenas SDXL / Illustrious / NoobAI / Pony."
+        info["summary"] = "Arquitetura incompatível (FLUX / SD3 / Z-Image / Anima). Este estúdio suporta apenas SDXL / Illustrious / NoobAI / Pony."
         return info
 
-    # Deteccao de LoRA / LyCORIS
-    is_lycoris = any(
-        (".hada_w" in k or ".lokr_w" in k or ".dora_scale" in k) for k in keys
-    )
+    is_lycoris = any((".hada_w" in k or ".lokr_w" in k or ".dora_scale" in k) for k in keys)
     is_lora = any(
         (
             "lora_down" in k
@@ -322,7 +439,6 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
             is_sdxl_lora = True
 
         if not is_sdxl_lora and ("lora_te_" in joined or info["size_mb"] < 200):
-            # Verifica shape de cross-attention se possivel para diferenciar SD1.5 (768) vs SDXL (2048)
             try:
                 with safe_open(file_path, framework="pt", device="cpu") as f:
                     for k in keys:
@@ -340,7 +456,7 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
             info["kind"] = "lora_lycoris"
             info["compatible_sdxl"] = False
             info["summary"] = (
-                "Arquivo LyCORIS (LoHa/LoKr) detectado. O carregador nativo Diffusers/PEFT "
+                "Arquivo LyCORIS (LoHa/LoKr/DoRA) detectado. O carregador nativo Diffusers/PEFT "
                 "suporta apenas LoRA padrão (SDXL/Illustrious/NoobAI/Pony)."
             )
             return info
@@ -348,14 +464,13 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
         if is_sdxl_lora:
             info["kind"] = "lora_sdxl"
             info["compatible_sdxl"] = True
-            info["summary"] = f"LoRA SDXL válido ({info['size_mb']} MB)."
+            info["summary"] = f"LoRA SDXL válido ({info['size_mb']} MB | Família: {info['family']})."
         else:
             info["kind"] = "lora_sd15"
             info["compatible_sdxl"] = False
             info["summary"] = "LoRA de SD 1.5 detectado (incompatível com modelos base SDXL)."
         return info
 
-    # Deteccao de Checkpoint Base
     if has_base_unet:
         has_sdxl_marker = any(
             (
@@ -372,15 +487,9 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
             info["summary"] = "Checkpoint SD 1.5 detectado (incompatível com pipeline SDXL)."
             return info
 
-        has_clip_l = any(
-            k.startswith(("conditioner.embedders.0.", "text_encoder.")) for k in keys
-        )
-        has_clip_g = any(
-            k.startswith(("conditioner.embedders.1.", "text_encoder_2.")) for k in keys
-        )
-        has_vae = any(
-            k.startswith(("first_stage_model.", "vae.")) for k in keys
-        )
+        has_clip_l = any(k.startswith(("conditioner.embedders.0.", "text_encoder.")) for k in keys)
+        has_clip_g = any(k.startswith(("conditioner.embedders.1.", "text_encoder_2.")) for k in keys)
+        has_vae = any(k.startswith(("first_stage_model.", "vae.")) for k in keys)
         info["has_clip_l"] = has_clip_l
         info["has_clip_g"] = has_clip_g
         info["has_vae"] = has_vae
@@ -429,20 +538,23 @@ def clear_disk_cache() -> str:
                 freed += os.path.getsize(fp)
                 os.remove(fp)
                 removed += 1
-    return (
+    msg = (
         f"Cache de disco limpo: {removed} arquivo(s) removido(s), "
         f"{freed / (1024**3):.2f} GB liberados. Seus links na Biblioteca foram mantidos."
     )
+    ui_log(msg)
+    return msg
 
 
 class StudioEngine:
-    """Gerencia ciclo de vida de checkpoints, LoRAs multi-adapter, IP-Adapter e VRAM."""
+    """Gerencia ciclo de vida de checkpoints, LoRAs multi-adapter, IP-Adapter, VAE e VRAM."""
 
     def __init__(self):
         self.gpu_name, self.vram_gb, self.dtype = check_cuda()
+        self.recommended_offload: bool = self.vram_gb <= 16.5
         self.pipe: Optional[StableDiffusionXLPipeline] = None
         self.model_id: Optional[str] = None
-        self.use_offload: bool = False
+        self.use_offload: bool = self.recommended_offload
         self.active_sampler: Optional[str] = None
         self.active_lora_signature: Optional[str] = None
         self.active_peft_layers: int = 0
@@ -453,6 +565,12 @@ class StudioEngine:
         self.output_dir = DEFAULT_OUTPUT_DIR
         self.use_drive = False
         self.civitai_token: str = os.environ.get("CIVITAI_TOKEN", "").strip()
+        self.civitai_red_token: str = os.environ.get("CIVITAI_RED_TOKEN", "").strip()
+        ui_log(
+            f"Motor inicializado: {self.gpu_name} ({self.vram_gb:.1f} GB) | "
+            f"Precisão: {str(self.dtype).replace('torch.', '')} | "
+            f"CPU Offload sugerido: {'LIGADO (T4/<=16GB)' if self.recommended_offload else 'DESLIGADO (L4/24GB+)'}"
+        )
 
     def set_civitai_token(self, token: str) -> str:
         clean = (token or "").strip()
@@ -460,15 +578,30 @@ class StudioEngine:
         if clean:
             os.environ["CIVITAI_TOKEN"] = clean
             masked = f"...{clean[-4:]}" if len(clean) >= 4 else "***"
-            return f"Token Civitai aplicado nesta sessão ({masked})."
-        os.environ.pop("CIVITAI_TOKEN", None)
-        return "Token Civitai removido da sessão."
+            msg = f"Token Civitai (.com) aplicado nesta sessão ({masked})."
+        else:
+            os.environ.pop("CIVITAI_TOKEN", None)
+            msg = "Token Civitai (.com) removido da sessão."
+        ui_log(msg)
+        return msg
 
-    def _token_status(self) -> str:
-        tok = self.civitai_token or os.environ.get("CIVITAI_TOKEN", "").strip()
+    def set_civitai_red_token(self, token: str) -> str:
+        clean = (token or "").strip()
+        self.civitai_red_token = clean
+        if clean:
+            os.environ["CIVITAI_RED_TOKEN"] = clean
+            masked = f"...{clean[-4:]}" if len(clean) >= 4 else "***"
+            msg = f"Token Civitai (.red) aplicado nesta sessão ({masked})."
+        else:
+            os.environ.pop("CIVITAI_RED_TOKEN", None)
+            msg = "Token Civitai (.red) removido da sessão."
+        ui_log(msg)
+        return msg
+
+    def _mask_token(self, tok: str) -> str:
         if not tok:
-            return "Não configurado (opcional — configure em Colab Secrets ou na Aba 6)"
-        return f"Configurado (***{tok[-4:]})" if len(tok) >= 4 else "Configurado"
+            return "Não configurado"
+        return f"OK (***{tok[-4:]})" if len(tok) >= 4 else "OK"
 
     def _count_active_peft_layers(self, adapter_name: Optional[str] = None) -> Dict[str, int]:
         counts = {"unet": 0, "te1": 0, "te2": 0, "total": 0}
@@ -484,10 +617,7 @@ class StudioEngine:
                 if lora_a is None:
                     continue
                 if isinstance(lora_a, (dict, torch.nn.ModuleDict)):
-                    if adapter_name is None:
-                        matched = len(lora_a) > 0
-                    else:
-                        matched = adapter_name in lora_a
+                    matched = (len(lora_a) > 0) if adapter_name is None else (adapter_name in lora_a)
                     if matched:
                         counts[key_name] += 1
                         counts["total"] += 1
@@ -496,13 +626,17 @@ class StudioEngine:
     def get_status_text(self) -> str:
         alloc = torch.cuda.memory_allocated(0) / (1024 ** 3)
         res = torch.cuda.memory_reserved(0) / (1024 ** 3)
+        tok_com = self.civitai_token or os.environ.get("CIVITAI_TOKEN", "").strip()
+        tok_red = self.civitai_red_token or os.environ.get("CIVITAI_RED_TOKEN", "").strip()
+        vae_mode = "float32 (estável p/ T4)" if self.dtype == torch.float16 else "bfloat16 nativo (L4)"
         return (
-            f"GPU: {self.gpu_name} | Precisão: {str(self.dtype).replace('torch.', '')}\n"
+            f"GPU: {self.gpu_name} | Precisão: {str(self.dtype).replace('torch.', '')} | VAE: {vae_mode}\n"
             f"VRAM: {alloc:.2f} GB alocada / {res:.2f} GB reservada (Total: {self.vram_gb:.1f} GB)\n"
             f"{get_disk_usage_text()}\n"
-            f"Modelo ativo: {self.model_id or 'Nenhum (carrega sob demanda)'}\n"
+            f"Modelo ativo: {self.model_id or 'Nenhum (carrega sob demanda)'} | CPU Offload: {self.use_offload}\n"
             f"Adaptadores/LoRA: {self.active_adapters_desc} (Camadas PEFT ativas: {self.active_peft_layers})\n"
-            f"IP-Adapter: {self.ip_adapter_mode or 'Descarregado'} | Token Civitai: {self._token_status()}\n"
+            f"IP-Adapter: {self.ip_adapter_mode or 'Descarregado'}\n"
+            f"Civitai .com: {self._mask_token(tok_com)} | Civitai .red: {self._mask_token(tok_red)}\n"
             f"Pasta de saída: {self.output_dir}"
         )
 
@@ -516,10 +650,13 @@ class StudioEngine:
             os.makedirs(DRIVE_OUTPUT_DIR, exist_ok=True)
             self.output_dir = DRIVE_OUTPUT_DIR
             self.use_drive = True
-            return f"Salvamento automático no Google Drive ATIVADO: {self.output_dir}"
-        self.output_dir = DEFAULT_OUTPUT_DIR
-        self.use_drive = False
-        return f"Salvamento local restaurado: {self.output_dir}"
+            msg = f"Salvamento automático no Google Drive ATIVADO: {self.output_dir}"
+        else:
+            self.output_dir = DEFAULT_OUTPUT_DIR
+            self.use_drive = False
+            msg = f"Salvamento local restaurado: {self.output_dir}"
+        ui_log(msg)
+        return msg
 
     def _apply_vae_optimizations(self, pipe):
         if hasattr(pipe, "vae") and pipe.vae is not None:
@@ -527,6 +664,10 @@ class StudioEngine:
                 pipe.vae.enable_slicing()
             if hasattr(pipe.vae, "enable_tiling"):
                 pipe.vae.enable_tiling()
+            # Na T4 (float16), fixa VAE em float32 uma unica vez: evita imagens pretas e remove aviso upcast_vae.
+            # Na L4 (bfloat16), mantem bfloat16 nativo sem custo extra.
+            if self.dtype == torch.float16:
+                pipe.vae.to(dtype=torch.float32)
 
     def unload_all(self) -> str:
         if self.pipe is not None:
@@ -543,7 +684,7 @@ class StudioEngine:
         self.ip_adapter_mode = None
         gc.collect()
         torch.cuda.empty_cache()
-        logger.info("VRAM limpa e modelos descarregados.")
+        ui_log("VRAM limpa e todos os modelos foram descarregados.")
         return "Todos os modelos foram descarregados e a VRAM foi limpa."
 
     def _load_single_file_with_fallback(self, ckpt_path: str) -> StableDiffusionXLPipeline:
@@ -559,17 +700,17 @@ class StudioEngine:
 
         extra_kwargs: Dict[str, Any] = {}
         if kind == "checkpoint_sdxl_no_clip" or not meta_info["has_clip_l"]:
-            logger.info("Checkpoint sem CLIP-L embutido — carregando text_encoder padrão SDXL 1.0.")
+            ui_log("Checkpoint sem CLIP-L embutido — injetando text_encoder padrão SDXL 1.0.")
             extra_kwargs["text_encoder"] = CLIPTextModel.from_pretrained(
                 SDXL_BASE_REPO, subfolder="text_encoder", torch_dtype=self.dtype
             )
         if kind == "checkpoint_sdxl_no_clip" or not meta_info["has_clip_g"]:
-            logger.info("Checkpoint sem CLIP-G embutido — carregando text_encoder_2 padrão SDXL 1.0.")
+            ui_log("Checkpoint sem CLIP-G embutido — injetando text_encoder_2 padrão SDXL 1.0.")
             extra_kwargs["text_encoder_2"] = CLIPTextModelWithProjection.from_pretrained(
                 SDXL_BASE_REPO, subfolder="text_encoder_2", torch_dtype=self.dtype
             )
         if kind in ("checkpoint_sdxl", "checkpoint_sdxl_no_clip") and not meta_info["has_vae"]:
-            logger.info("Checkpoint sem VAE embutido — carregando VAE padrão SDXL 1.0.")
+            ui_log("Checkpoint sem VAE embutido — injetando VAE padrão SDXL 1.0.")
             extra_kwargs["vae"] = AutoencoderKL.from_pretrained(
                 SDXL_BASE_REPO, subfolder="vae", torch_dtype=self.dtype
             )
@@ -584,7 +725,7 @@ class StudioEngine:
         except Exception as exc:
             err_name = type(exc).__name__
             if "SingleFileComponentError" in err_name or "CLIPTextModel" in str(exc):
-                logger.warning("Retry com fallback explícito de CLIP/VAE devido a: %s", exc)
+                ui_log(f"Retry com fallback explícito de CLIP/VAE devido a: {exc}", "WARNING")
                 te1 = extra_kwargs.get("text_encoder") or CLIPTextModel.from_pretrained(
                     SDXL_BASE_REPO, subfolder="text_encoder", torch_dtype=self.dtype
                 )
@@ -623,10 +764,16 @@ class StudioEngine:
             gc.collect()
             torch.cuda.empty_cache()
 
-        logger.info("Carregando checkpoint base: %s (offload=%s)", model_id, use_offload)
+        t0 = time.time()
+        ui_log(f"Carregando checkpoint base: {model_id} (CPU Offload={use_offload})")
         if model_id.endswith(".safetensors") or model_id.startswith("http"):
             ckpt_path = (
-                download_with_curl(model_id, CACHE_DIR, civitai_token=self.civitai_token)
+                download_with_curl(
+                    model_id,
+                    CACHE_DIR,
+                    civitai_token=self.civitai_token,
+                    civitai_red_token=self.civitai_red_token,
+                )
                 if model_id.startswith("http")
                 else model_id
             )
@@ -660,6 +807,7 @@ class StudioEngine:
         self.active_peft_layers = 0
         self.active_adapters_desc = "Nenhum"
         self.ip_adapter_mode = None
+        ui_log(f"Checkpoint pronto em {time.time() - t0:.1f}s.")
         return pipe
 
     def apply_scheduler(self, sampler_key: str):
@@ -701,7 +849,7 @@ class StudioEngine:
         signature = f"accel={accel}|lora={lora_src}|w={w_val}"
 
         if self.active_lora_signature == signature:
-            return f"Adaptadores mantidos: {self.active_adapters_desc} ({self.active_peft_layers} camadas PEFT)"
+            return f"Ativo: {self.active_adapters_desc}"
 
         try:
             self.pipe.unload_lora_weights()
@@ -722,7 +870,7 @@ class StudioEngine:
         desc_parts: List[str] = []
 
         if accel == "lightning_4":
-            logger.info("Carregando adaptador SDXL-Lightning 4-Step")
+            ui_log("Ativando SDXL-Lightning 4-Step...")
             self.pipe.load_lora_weights(
                 "ByteDance/SDXL-Lightning",
                 weight_name="sdxl_lightning_4step_lora.safetensors",
@@ -732,7 +880,7 @@ class StudioEngine:
             adapter_weights.append(1.0)
             desc_parts.append("Lightning 4p (1.0)")
         elif accel == "lightning_8":
-            logger.info("Carregando adaptador SDXL-Lightning 8-Step")
+            ui_log("Ativando SDXL-Lightning 8-Step...")
             self.pipe.load_lora_weights(
                 "ByteDance/SDXL-Lightning",
                 weight_name="sdxl_lightning_8step_lora.safetensors",
@@ -742,16 +890,20 @@ class StudioEngine:
             adapter_weights.append(1.0)
             desc_parts.append("Lightning 8p (1.0)")
 
+        local_lora_path = ""
         if lora_src:
             if lora_src.startswith("http"):
-                local_path = download_with_curl(
-                    lora_src, LORA_CACHE_DIR, civitai_token=self.civitai_token
+                local_lora_path = download_with_curl(
+                    lora_src,
+                    LORA_CACHE_DIR,
+                    civitai_token=self.civitai_token,
+                    civitai_red_token=self.civitai_red_token,
                 )
             else:
-                local_path = lora_src
+                local_lora_path = lora_src
 
-            if os.path.isfile(local_path) and local_path.endswith(".safetensors"):
-                meta_info = inspect_safetensors_file(local_path)
+            if os.path.isfile(local_lora_path) and local_lora_path.endswith(".safetensors"):
+                meta_info = inspect_safetensors_file(local_lora_path)
                 if meta_info["kind"] in ("checkpoint_sdxl", "checkpoint_sdxl_no_clip", "checkpoint_sd15"):
                     raise ValueError(
                         f"Este arquivo é um Checkpoint Base ({meta_info['size_mb']} MB), não um LoRA! "
@@ -760,11 +912,11 @@ class StudioEngine:
                 if not meta_info["compatible_sdxl"] and meta_info["kind"] != "unknown":
                     raise ValueError(meta_info["summary"])
 
-            logger.info("Carregando LoRA customizado: %s (peso %.2f)", local_path, w_val)
-            self.pipe.load_lora_weights(local_path, adapter_name="custom")
+            ui_log(f"Injetando LoRA: {custom_label or os.path.basename(local_lora_path)} (peso {w_val})")
+            self.pipe.load_lora_weights(local_lora_path, adapter_name="custom")
             adapter_names.append("custom")
             adapter_weights.append(w_val)
-            label_show = custom_label or os.path.basename(local_path)
+            label_show = custom_label or os.path.basename(local_lora_path)
             desc_parts.append(f"{label_show} ({w_val})")
 
         if adapter_names:
@@ -790,35 +942,26 @@ class StudioEngine:
 
             if "custom" in adapter_names and custom_counts["total"] == 0 and "custom" not in active_registered:
                 sample_keys = []
-                if lora_src:
-                    cand_path = (
-                        download_with_curl(lora_src, LORA_CACHE_DIR, civitai_token=self.civitai_token)
-                        if lora_src.startswith("http")
-                        else lora_src
-                    )
-                    if os.path.isfile(cand_path) and cand_path.endswith(".safetensors"):
-                        try:
-                            with safe_open(cand_path, framework="pt", device="cpu") as sf:
-                                sample_keys = list(sf.keys())[:10]
-                        except Exception:
-                            pass
-                logger.error(
-                    "LoRA custom com 0 camadas PEFT injetadas. Amostra de chaves: %s", sample_keys
-                )
+                if local_lora_path and os.path.isfile(local_lora_path) and local_lora_path.endswith(".safetensors"):
+                    try:
+                        with safe_open(local_lora_path, framework="pt", device="cpu") as sf:
+                            sample_keys = list(sf.keys())[:10]
+                    except Exception:
+                        pass
+                ui_log(f"LoRA custom com 0 camadas PEFT. Amostra de chaves: {sample_keys}", "ERROR")
                 raise RuntimeError(
-                    "O LoRA foi baixado, mas nenhuma camada PEFT foi injetada no modelo base "
-                    "(verifique studio.log para as chaves do arquivo)."
+                    "O LoRA foi baixado, mas nenhuma camada PEFT foi injetada no modelo base."
                 )
 
             if "custom" in adapter_names:
                 detail = (
-                    f"UNet: {custom_counts['unet']}, TE1: {custom_counts['te1']}, TE2: {custom_counts['te2']}"
+                    f"UNet:{custom_counts['unet']} TE1:{custom_counts['te1']} TE2:{custom_counts['te2']}"
                 )
                 self.active_adapters_desc = f"{self.active_adapters_desc} [{detail}]"
 
         self.active_lora_signature = signature
-        logger.info("Adaptadores ativos: %s (%d camadas PEFT)", self.active_adapters_desc, self.active_peft_layers)
-        return f"Ativo: {self.active_adapters_desc} ({self.active_peft_layers} camadas PEFT)"
+        ui_log(f"Adaptadores ativos: {self.active_adapters_desc} ({self.active_peft_layers} camadas PEFT)")
+        return f"Ativo: {self.active_adapters_desc}"
 
     def ensure_ip_adapter(self, mode: Optional[str], scale: float = 0.65):
         if self.pipe is None:
@@ -841,7 +984,7 @@ class StudioEngine:
                     pass
 
             if self.image_encoder is None:
-                logger.info("Baixando ViT-H Image Encoder (h94/IP-Adapter) sob demanda...")
+                ui_log("Baixando ViT-H Image Encoder (h94/IP-Adapter) sob demanda...")
                 self.image_encoder = CLIPVisionModelWithProjection.from_pretrained(
                     "h94/IP-Adapter",
                     subfolder="models/image_encoder",
@@ -862,7 +1005,7 @@ class StudioEngine:
                 if mode == "face"
                 else "ip-adapter-plus_sdxl_vit-h.safetensors"
             )
-            logger.info("Carregando IP-Adapter: %s", weight_name)
+            ui_log(f"Carregando IP-Adapter: {weight_name}")
             self.pipe.load_ip_adapter(
                 "h94/IP-Adapter",
                 subfolder="sdxl_models",
@@ -898,71 +1041,118 @@ class StudioEngine:
         return sub
 
 
-# ---------- Codificador de Prompts Longos (remove limite de 77 tokens do SDXL) ----------
+# ---------- Codificador de Prompts Longos (ate 600 tokens / 8 blocos CLIP — compativel com CPU Offload) ----------
 
 def _chunk_ids(tokenizer, text: str, max_chunks: int) -> List[List[int]]:
     bos = tokenizer.bos_token_id
     eos = tokenizer.eos_token_id
     pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos
-    ids = tokenizer(text, add_special_tokens=False).input_ids
+    ids = tokenizer(text, add_special_tokens=False, truncation=False).input_ids
+    max_tokens = max_chunks * 75
+    ids = ids[:max_tokens]
     chunks = [ids[i : i + 75] for i in range(0, len(ids), 75)] or [[]]
     while len(chunks) < max_chunks:
         chunks.append([])
     return [[bos] + c + [eos] + [pad] * (75 - len(c)) for c in chunks[:max_chunks]]
 
 
+def estimate_prompt_tokens(pipe, prompt: str, negative_prompt: str = "") -> Dict[str, int]:
+    """Conta tokens reais usando o tokenizer ativo (ou estimativa se nenhum modelo estiver carregado)."""
+    p = (prompt or "").strip()
+    n = (negative_prompt or "").strip()
+    if pipe is not None and hasattr(pipe, "tokenizer") and hasattr(pipe, "tokenizer_2"):
+        try:
+            pos_tok = max(
+                len(pipe.tokenizer(p, add_special_tokens=False, truncation=False).input_ids),
+                len(pipe.tokenizer_2(p, add_special_tokens=False, truncation=False).input_ids),
+            )
+            neg_tok = max(
+                len(pipe.tokenizer(n, add_special_tokens=False, truncation=False).input_ids),
+                len(pipe.tokenizer_2(n, add_special_tokens=False, truncation=False).input_ids),
+            )
+            chunks = min(max(math.ceil(max(pos_tok, neg_tok, 1) / 75), 1), MAX_PROMPT_CHUNKS)
+            return {"pos": pos_tok, "neg": neg_tok, "chunks": chunks, "max_tokens": MAX_PROMPT_CHUNKS * 75}
+        except Exception:
+            pass
+    # Estimativa aproximada antes do primeiro load de modelo
+    pos_est = int(len(p.replace(",", " , ").split()) * 1.15) if p else 0
+    neg_est = int(len(n.replace(",", " , ").split()) * 1.15) if n else 0
+    chunks = min(max(math.ceil(max(pos_est, neg_est, 1) / 75), 1), MAX_PROMPT_CHUNKS)
+    return {"pos": pos_est, "neg": neg_est, "chunks": chunks, "max_tokens": MAX_PROMPT_CHUNKS * 75}
+
+
 def build_prompt_kwargs(pipe, prompt: str, negative_prompt: str, cfg: float) -> Dict:
-    """Usa embeddings em blocos quando o prompt passa de 75 tokens; fallback nativo abaixo disso."""
+    """Codifica prompts longos (ate 600 tokens / 8 blocos CLIP) em lote por encoder — 100% seguro com CPU Offload."""
     prompt = (prompt or "").strip()
     negative_prompt = (negative_prompt or "").strip()
 
     try:
-        n1 = len(pipe.tokenizer(prompt, add_special_tokens=False).input_ids)
-        n2 = len(pipe.tokenizer_2(prompt, add_special_tokens=False).input_ids)
-        nn1 = len(pipe.tokenizer(negative_prompt, add_special_tokens=False).input_ids)
-        nn2 = len(pipe.tokenizer_2(negative_prompt, add_special_tokens=False).input_ids)
-        max_chunks = max(math.ceil(max(n1, n2, nn1, nn2, 1) / 75), 1)
+        n1 = len(pipe.tokenizer(prompt, add_special_tokens=False, truncation=False).input_ids)
+        n2 = len(pipe.tokenizer_2(prompt, add_special_tokens=False, truncation=False).input_ids)
+        nn1 = len(pipe.tokenizer(negative_prompt, add_special_tokens=False, truncation=False).input_ids)
+        nn2 = len(pipe.tokenizer_2(negative_prompt, add_special_tokens=False, truncation=False).input_ids)
+        max_tok = max(n1, n2, nn1, nn2, 1)
+        max_chunks = min(max(math.ceil(max_tok / 75), 1), MAX_PROMPT_CHUNKS)
 
         if max_chunks <= 1:
+            ui_log(f"Prompt codificado (nativo): {max(n1, n2)} tokens pos / {max(nn1, nn2)} tokens neg (1 bloco CLIP).")
             return {"prompt": prompt, "negative_prompt": negative_prompt}
 
-        exec_dev = getattr(pipe, "_execution_device", torch.device("cuda"))
-        dtype = pipe.unet.dtype
+        # Dispositivo real de execucao (cuda:0 mesmo quando os pesos estao estacionados na CPU via CPU Offload)
+        exec_dev = getattr(pipe, "_execution_device", None)
+        if exec_dev is None or (isinstance(exec_dev, torch.device) and exec_dev.type == "meta"):
+            exec_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        elif isinstance(exec_dev, str):
+            exec_dev = torch.device(exec_dev)
 
-        def encode_pair(text: str):
-            c1 = _chunk_ids(pipe.tokenizer, text, max_chunks)
-            c2 = _chunk_ids(pipe.tokenizer_2, text, max_chunks)
-            dev1 = next(pipe.text_encoder.parameters()).device
-            dev2 = next(pipe.text_encoder_2.parameters()).device
+        dtype = pipe.unet.dtype if getattr(pipe, "unet", None) is not None else torch.float16
 
-            embeds_list = []
-            pooled = None
-            with torch.inference_mode():
-                for idx in range(max_chunks):
-                    t1 = torch.tensor([c1[idx]], dtype=torch.long, device=dev1)
-                    t2 = torch.tensor([c2[idx]], dtype=torch.long, device=dev2)
-                    o1 = pipe.text_encoder(t1, output_hidden_states=True)
-                    o2 = pipe.text_encoder_2(t2, output_hidden_states=True)
-                    h1 = o1.hidden_states[-2].to(device=exec_dev, dtype=dtype)
-                    h2 = o2.hidden_states[-2].to(device=exec_dev, dtype=dtype)
-                    if idx == 0:
-                        pooled = o2[0].to(device=exec_dev, dtype=dtype)
-                    embeds_list.append(torch.cat([h1, h2], dim=-1))
-            return torch.cat(embeds_list, dim=1), pooled
+        pos_c1 = _chunk_ids(pipe.tokenizer, prompt, max_chunks)
+        pos_c2 = _chunk_ids(pipe.tokenizer_2, prompt, max_chunks)
+        use_neg = float(cfg) > 1.0
+        neg_c1 = _chunk_ids(pipe.tokenizer, negative_prompt, max_chunks) if use_neg else None
+        neg_c2 = _chunk_ids(pipe.tokenizer_2, negative_prompt, max_chunks) if use_neg else None
 
-        pos_emb, pos_pool = encode_pair(prompt)
-        neg_emb, neg_pool = encode_pair(negative_prompt)
-        kwargs = {
-            "prompt_embeds": pos_emb,
-            "pooled_prompt_embeds": pos_pool,
-        }
-        if cfg > 1.0:
-            kwargs["negative_prompt_embeds"] = neg_emb
-            kwargs["negative_pooled_prompt_embeds"] = neg_pool
+        # Passada 1: CLIP-L (text_encoder) em lote unico (evita ping-pong CPU<->GPU no CPU Offload)
+        with torch.inference_mode():
+            t1_all = torch.tensor(
+                pos_c1 + (neg_c1 if use_neg else []), dtype=torch.long, device=exec_dev
+            )
+            o1 = pipe.text_encoder(t1_all, output_hidden_states=True)
+            h1_all = o1.hidden_states[-2].to(device=exec_dev, dtype=dtype)
+            h1_pos = h1_all[:max_chunks].reshape(1, max_chunks * 77, -1)
+            h1_neg = h1_all[max_chunks:].reshape(1, max_chunks * 77, -1) if use_neg else None
+
+            # Passada 2: CLIP-G (text_encoder_2) em lote unico
+            t2_all = torch.tensor(
+                pos_c2 + (neg_c2 if use_neg else []), dtype=torch.long, device=exec_dev
+            )
+            o2 = pipe.text_encoder_2(t2_all, output_hidden_states=True)
+            h2_all = o2.hidden_states[-2].to(device=exec_dev, dtype=dtype)
+            pooled_all = o2[0].to(device=exec_dev, dtype=dtype)
+
+            h2_pos = h2_all[:max_chunks].reshape(1, max_chunks * 77, -1)
+            pos_pool = pooled_all[0:1]
+            pos_emb = torch.cat([h1_pos, h2_pos], dim=-1)
+
+            kwargs: Dict[str, Any] = {
+                "prompt_embeds": pos_emb,
+                "pooled_prompt_embeds": pos_pool,
+            }
+            if use_neg and h1_neg is not None:
+                h2_neg = h2_all[max_chunks:].reshape(1, max_chunks * 77, -1)
+                neg_pool = pooled_all[max_chunks : max_chunks + 1]
+                kwargs["negative_prompt_embeds"] = torch.cat([h1_neg, h2_neg], dim=-1)
+                kwargs["negative_pooled_prompt_embeds"] = neg_pool
+
+        ui_log(
+            f"Prompt longo codificado SEM CORTE: {max(n1, n2)} tokens pos / {max(nn1, nn2)} tokens neg "
+            f"({max_chunks} blocos CLIP, limite {MAX_PROMPT_CHUNKS * 75} tokens)."
+        )
         return kwargs
 
     except Exception as exc:
-        logger.warning("Fallback para encoder padrão devido a: %s", exc)
+        ui_log(f"Fallback para encoder padrão (limite 77 tokens) devido a: {exc}", "WARNING")
         return {"prompt": prompt, "negative_prompt": negative_prompt}
 
 
