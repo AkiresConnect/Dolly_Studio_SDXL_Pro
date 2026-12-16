@@ -3,10 +3,11 @@ import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import threading
 import zipfile
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import cv2
@@ -14,6 +15,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageFilter
 from diffusers import (
+    AutoencoderKL,
     AutoPipelineForImage2Image,
     AutoPipelineForInpainting,
     DPMSolverMultistepScheduler,
@@ -21,13 +23,20 @@ from diffusers import (
     EulerDiscreteScheduler,
     StableDiffusionXLPipeline,
 )
-from transformers import CLIPImageProcessor, CLIPVisionModelWithProjection
+from safetensors import safe_open
+from transformers import (
+    CLIPImageProcessor,
+    CLIPTextModel,
+    CLIPTextModelWithProjection,
+    CLIPVisionModelWithProjection,
+)
 
 # Diretorios e logs estruturados
 DEFAULT_OUTPUT_DIR = "/content/studio_outputs"
 DRIVE_OUTPUT_DIR = "/content/drive/MyDrive/StudioSDXL_Outputs"
 CACHE_DIR = "/content/studio_cache"
 LORA_CACHE_DIR = os.path.join(CACHE_DIR, "loras")
+SDXL_BASE_REPO = "stabilityai/stable-diffusion-xl-base-1.0"
 
 os.makedirs(DEFAULT_OUTPUT_DIR, exist_ok=True)
 os.makedirs(CACHE_DIR, exist_ok=True)
@@ -42,18 +51,7 @@ logging.basicConfig(
 logger = logging.getLogger("studio_sdxl")
 
 STOP_EVENT = threading.Event()
-
-# Catalogo de modelos base (sem censura)
-MODELS = {
-    "juggernaut_v9": "RunDiffusion/Juggernaut-XL-v9",
-    "realvis_v4": "SG161222/RealVisXL_V4.0",
-    "animagine_31": "cagliostrolab/animagine-xl-3.1",
-}
-MODEL_CHOICES = [
-    ("Juggernaut XL v9 (Fotorrealismo versátil)", "juggernaut_v9"),
-    ("RealVisXL v4.0 (Retratos / realismo extremo)", "realvis_v4"),
-    ("Animagine XL 3.1 (Anime / Ilustração)", "animagine_31"),
-]
+_TRANSLATION_CACHE: Dict[str, str] = {}
 
 RESOLUTIONS = {
     "sq_1024": (1024, 1024),
@@ -73,20 +71,28 @@ RESOLUTION_CHOICES = [
     ("Paisagem 4:3 (1152x896)", "land_1152"),
     ("Câmera DSLR 3:2 (1216x832)", "dslr_1216"),
     ("Cinema 16:9 (1344x768)", "cine_1344"),
-    ("Personalizado (usar sliders abaixo)", "custom"),
+    ("Personalizado (Aba 6)", "custom"),
 ]
 
 SAMPLER_CHOICES = [
-    ("DPM++ 2M Karras (Qualidade padrão)", "dpmpp_2m_karras"),
+    ("DPM++ 2M Karras (Padrão)", "dpmpp_2m_karras"),
     ("DPM++ 2M SDE Karras (Textura / Foto)", "dpmpp_sde_karras"),
     ("Euler a (Criativo / Ilustração)", "euler_a"),
-    ("Euler Trailing (Obrigatório p/ Lightning)", "euler_trailing"),
+    ("Euler Trailing (Lightning)", "euler_trailing"),
 ]
 
 ACCEL_CHOICES = [
     ("Desativado (Qualidade máxima)", "none"),
     ("SDXL-Lightning 4 Passos (Turbo ~5s)", "lightning_4"),
     ("SDXL-Lightning 8 Passos (Rápido ~8s)", "lightning_8"),
+]
+
+QUALITY_PROFILE_CHOICES = [
+    ("Turbo 4p (Rascunho ~5s)", "turbo_4"),
+    ("Rápido 8p (Teste ~8s)", "fast_8"),
+    ("Padrão (28p)", "balanced"),
+    ("Alta + Face Fix (38p)", "quality"),
+    ("Manual (usar Aba 6)", "manual"),
 ]
 
 ANATOMY_NEGATIVE_BOOST = (
@@ -112,6 +118,25 @@ def check_cuda() -> Tuple[str, float, torch.dtype]:
     else:
         dtype = torch.float16
     return name, vram, dtype
+
+
+def translate_text_pt_en(text: str) -> str:
+    """Traduz texto livre PT -> EN sob demanda com cache em RAM e fallback seguro."""
+    clean = (text or "").strip()
+    if not clean:
+        return ""
+    if clean in _TRANSLATION_CACHE:
+        return _TRANSLATION_CACHE[clean]
+    try:
+        from deep_translator import GoogleTranslator
+
+        translated = GoogleTranslator(source="auto", target="en").translate(clean)
+        result = (translated or clean).strip()
+        _TRANSLATION_CACHE[clean] = result
+        return result
+    except Exception as exc:
+        logger.warning("Falha na tradução automática (usando original): %s", exc)
+        return clean
 
 
 def _build_safe_cache_filename(url: str, default_ext: str = ".safetensors") -> str:
@@ -165,7 +190,7 @@ def download_with_curl(
             if "civitai.com" in url_clean and not token:
                 raise RuntimeError(
                     f"Falha no download do Civitai ({err_msg}). "
-                    "Configure o Secret 'CIVITAI_TOKEN' no Colab ou informe sua API Key na Aba 5."
+                    "Configure o Secret 'CIVITAI_TOKEN' no Colab ou informe sua API Key na Aba 6."
                 )
             raise RuntimeError(f"Falha no download (curl): {err_msg}")
 
@@ -178,8 +203,240 @@ def download_with_curl(
     return local_path
 
 
+def _extract_top_tags_from_metadata(meta: Dict[str, str], limit: int = 8) -> List[str]:
+    tags: List[str] = []
+    for direct_key in ("modelspec.trigger_words", "ss_trigger_words", "trigger_words"):
+        raw = meta.get(direct_key)
+        if raw:
+            for item in str(raw).split(","):
+                t = item.strip()
+                if t and t not in tags:
+                    tags.append(t)
+
+    freq_raw = meta.get("ss_tag_frequency")
+    if freq_raw and len(tags) < limit:
+        try:
+            freq_data = json.loads(freq_raw)
+            merged: Dict[str, int] = {}
+            if isinstance(freq_data, dict):
+                for sub in freq_data.values():
+                    if isinstance(sub, dict):
+                        for k, v in sub.items():
+                            try:
+                                merged[k.strip()] = merged.get(k.strip(), 0) + int(v)
+                            except (ValueError, TypeError):
+                                continue
+            sorted_tags = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)
+            for k, _ in sorted_tags:
+                if k and k not in tags:
+                    tags.append(k)
+                if len(tags) >= limit:
+                    break
+        except Exception:
+            pass
+    return tags[:limit]
+
+
+def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
+    """Inspeciona cabeçalho de um arquivo .safetensors sem carregar pesos na RAM/VRAM."""
+    info: Dict[str, Any] = {
+        "path": file_path,
+        "size_mb": round(os.path.getsize(file_path) / (1024 * 1024), 1),
+        "kind": "unknown",
+        "compatible_sdxl": False,
+        "has_clip_l": False,
+        "has_clip_g": False,
+        "has_vae": False,
+        "base_model_hint": "",
+        "trigger_words": [],
+        "summary": "",
+    }
+    try:
+        with safe_open(file_path, framework="pt", device="cpu") as f:
+            keys = list(f.keys())
+            meta = f.metadata() or {}
+    except Exception as exc:
+        info["kind"] = "corrupted"
+        info["summary"] = f"Arquivo .safetensors inválido ou corrompido: {exc}"
+        return info
+
+    info["base_model_hint"] = (
+        meta.get("ss_sd_model_name")
+        or meta.get("ss_base_model_version")
+        or meta.get("modelspec.architecture")
+        or ""
+    )
+    info["trigger_words"] = _extract_top_tags_from_metadata(meta)
+
+    key_sample = keys[:400]
+    joined = "\n".join(key_sample)
+
+    # Deteccao de arquiteturas incompativeis (FLUX, SD3, Z-Image/Lumina)
+    is_flux_or_dit = any(
+        k.startswith(("double_blocks.", "single_blocks.", "lora_transformer_", "transformer.single_transformer_blocks"))
+        or ".double_blocks." in k
+        or "joint_blocks." in k
+        or "cap_embedder." in k
+        for k in keys
+    )
+    if is_flux_or_dit:
+        info["kind"] = "incompatible_dit"
+        info["compatible_sdxl"] = False
+        info["summary"] = "Arquitetura incompatível (FLUX / SD3 / Z-Image). Este estúdio suporta apenas SDXL / Illustrious / NoobAI / Pony."
+        return info
+
+    # Deteccao de LoRA / LyCORIS
+    is_lycoris = any(
+        (".hada_w" in k or ".lokr_w" in k or ".dora_scale" in k) for k in keys
+    )
+    is_lora = any(
+        (
+            "lora_down" in k
+            or "lora_up" in k
+            or "lora_A" in k
+            or "lora_B" in k
+            or k.startswith(("lora_unet_", "lora_te1_", "lora_te2_", "lora_te_"))
+        )
+        for k in keys
+    )
+    has_base_unet = any(
+        k.startswith(("model.diffusion_model.input_blocks.", "unet.down_blocks."))
+        and "lora" not in k
+        for k in keys
+    )
+
+    if (is_lora or is_lycoris) and not has_base_unet:
+        is_sdxl_lora = any(
+            (
+                "lora_te2_" in k
+                or "text_encoder_2" in k
+                or "label_emb" in k
+                or "add_embedding" in k
+                or "input_blocks_4_1_transformer_blocks_1" in k
+                or "down_blocks_1_attentions_0_transformer_blocks_1" in k
+            )
+            for k in keys
+        )
+        base_hint_low = info["base_model_hint"].lower()
+        if any(tag in base_hint_low for tag in ("sdxl", "xl", "illustrious", "noob", "pony")):
+            is_sdxl_lora = True
+
+        if not is_sdxl_lora and ("lora_te_" in joined or info["size_mb"] < 200):
+            # Verifica shape de cross-attention se possivel para diferenciar SD1.5 (768) vs SDXL (2048)
+            try:
+                with safe_open(file_path, framework="pt", device="cpu") as f:
+                    for k in keys:
+                        if "attn2_to_k.lora_down.weight" in k or "attn2.to_k.lora_A.weight" in k:
+                            shape = f.get_slice(k).get_shape()
+                            if len(shape) == 2 and shape[1] == 2048:
+                                is_sdxl_lora = True
+                            elif len(shape) == 2 and shape[1] == 768:
+                                is_sdxl_lora = False
+                            break
+            except Exception:
+                pass
+
+        if is_lycoris:
+            info["kind"] = "lora_lycoris"
+            info["compatible_sdxl"] = False
+            info["summary"] = (
+                "Arquivo LyCORIS (LoHa/LoKr) detectado. O carregador nativo Diffusers/PEFT "
+                "suporta apenas LoRA padrão (SDXL/Illustrious/NoobAI/Pony)."
+            )
+            return info
+
+        if is_sdxl_lora:
+            info["kind"] = "lora_sdxl"
+            info["compatible_sdxl"] = True
+            info["summary"] = f"LoRA SDXL válido ({info['size_mb']} MB)."
+        else:
+            info["kind"] = "lora_sd15"
+            info["compatible_sdxl"] = False
+            info["summary"] = "LoRA de SD 1.5 detectado (incompatível com modelos base SDXL)."
+        return info
+
+    # Deteccao de Checkpoint Base
+    if has_base_unet:
+        has_sdxl_marker = any(
+            (
+                "conditioner.embedders.1" in k
+                or "model.diffusion_model.label_emb" in k
+                or "text_encoder_2" in k
+                or "unet.add_embedding" in k
+            )
+            for k in keys
+        )
+        if not has_sdxl_marker:
+            info["kind"] = "checkpoint_sd15"
+            info["compatible_sdxl"] = False
+            info["summary"] = "Checkpoint SD 1.5 detectado (incompatível com pipeline SDXL)."
+            return info
+
+        has_clip_l = any(
+            k.startswith(("conditioner.embedders.0.", "text_encoder.")) for k in keys
+        )
+        has_clip_g = any(
+            k.startswith(("conditioner.embedders.1.", "text_encoder_2.")) for k in keys
+        )
+        has_vae = any(
+            k.startswith(("first_stage_model.", "vae.")) for k in keys
+        )
+        info["has_clip_l"] = has_clip_l
+        info["has_clip_g"] = has_clip_g
+        info["has_vae"] = has_vae
+        info["compatible_sdxl"] = True
+
+        if has_clip_l and has_clip_g:
+            info["kind"] = "checkpoint_sdxl"
+            info["summary"] = f"Checkpoint SDXL completo ({info['size_mb']} MB)."
+        else:
+            info["kind"] = "checkpoint_sdxl_no_clip"
+            info["summary"] = (
+                f"Checkpoint SDXL sem CLIP embutido ({info['size_mb']} MB) — "
+                "o estúdio injetará automaticamente os Text Encoders padrão do SDXL 1.0."
+            )
+        return info
+
+    info["kind"] = "unknown"
+    info["summary"] = f"Formato de .safetensors não reconhecido ({info['size_mb']} MB)."
+    return info
+
+
+def get_disk_usage_text(path: str = "/content") -> str:
+    try:
+        total, used, free = shutil.disk_usage(path)
+        cache_bytes = 0
+        for root, _, files in os.walk(CACHE_DIR):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                if os.path.isfile(fp):
+                    cache_bytes += os.path.getsize(fp)
+        return (
+            f"Disco livre: {free / (1024**3):.1f} GB / {total / (1024**3):.1f} GB "
+            f"| Cache de modelos: {cache_bytes / (1024**3):.2f} GB"
+        )
+    except Exception:
+        return "Disco: indisponível"
+
+
+def clear_disk_cache() -> str:
+    removed = 0
+    freed = 0
+    for root, _, files in os.walk(CACHE_DIR):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            if os.path.isfile(fp):
+                freed += os.path.getsize(fp)
+                os.remove(fp)
+                removed += 1
+    return (
+        f"Cache de disco limpo: {removed} arquivo(s) removido(s), "
+        f"{freed / (1024**3):.2f} GB liberados. Seus links na Biblioteca foram mantidos."
+    )
+
+
 class StudioEngine:
-    """Gerencia ciclo de vida de checkpoints, LoRAs, IP-Adapter e sub-pipelines na VRAM."""
+    """Gerencia ciclo de vida de checkpoints, LoRAs multi-adapter, IP-Adapter e VRAM."""
 
     def __init__(self):
         self.gpu_name, self.vram_gb, self.dtype = check_cuda()
@@ -187,9 +444,9 @@ class StudioEngine:
         self.model_id: Optional[str] = None
         self.use_offload: bool = False
         self.active_sampler: Optional[str] = None
-        self.active_lora: Optional[str] = None
-        self.custom_lora_path: Optional[str] = None
-        self.custom_lora_weight: float = 0.8
+        self.active_lora_signature: Optional[str] = None
+        self.active_peft_layers: int = 0
+        self.active_adapters_desc: str = "Nenhum"
         self.ip_adapter_mode: Optional[str] = None
         self.image_encoder = None
         self.feature_extractor = None
@@ -210,8 +467,22 @@ class StudioEngine:
     def _token_status(self) -> str:
         tok = self.civitai_token or os.environ.get("CIVITAI_TOKEN", "").strip()
         if not tok:
-            return "Não configurado (opcional — configure em Colab Secrets ou na Aba 5)"
+            return "Não configurado (opcional — configure em Colab Secrets ou na Aba 6)"
         return f"Configurado (***{tok[-4:]})" if len(tok) >= 4 else "Configurado"
+
+    def _count_active_peft_layers(self) -> int:
+        if self.pipe is None:
+            return 0
+        total = 0
+        for comp_name in ("unet", "text_encoder", "text_encoder_2"):
+            comp = getattr(self.pipe, comp_name, None)
+            if comp is None:
+                continue
+            for _, mod in comp.named_modules():
+                lora_a = getattr(mod, "lora_A", None)
+                if isinstance(lora_a, dict) and len(lora_a) > 0:
+                    total += 1
+        return total
 
     def get_status_text(self) -> str:
         alloc = torch.cuda.memory_allocated(0) / (1024 ** 3)
@@ -219,10 +490,10 @@ class StudioEngine:
         return (
             f"GPU: {self.gpu_name} | Precisão: {str(self.dtype).replace('torch.', '')}\n"
             f"VRAM: {alloc:.2f} GB alocada / {res:.2f} GB reservada (Total: {self.vram_gb:.1f} GB)\n"
+            f"{get_disk_usage_text()}\n"
             f"Modelo ativo: {self.model_id or 'Nenhum (carrega sob demanda)'}\n"
-            f"Acelerador/LoRA: {self.active_lora or 'Nenhum'} | "
-            f"IP-Adapter: {self.ip_adapter_mode or 'Descarregado'}\n"
-            f"Token Civitai: {self._token_status()}\n"
+            f"Adaptadores/LoRA: {self.active_adapters_desc} (Camadas PEFT ativas: {self.active_peft_layers})\n"
+            f"IP-Adapter: {self.ip_adapter_mode or 'Descarregado'} | Token Civitai: {self._token_status()}\n"
             f"Pasta de saída: {self.output_dir}"
         )
 
@@ -256,13 +527,73 @@ class StudioEngine:
             del self.image_encoder
             self.image_encoder = None
         self.model_id = None
-        self.active_lora = None
+        self.active_lora_signature = None
+        self.active_peft_layers = 0
+        self.active_adapters_desc = "Nenhum"
         self.active_sampler = None
         self.ip_adapter_mode = None
         gc.collect()
         torch.cuda.empty_cache()
         logger.info("VRAM limpa e modelos descarregados.")
         return "Todos os modelos foram descarregados e a VRAM foi limpa."
+
+    def _load_single_file_with_fallback(self, ckpt_path: str) -> StableDiffusionXLPipeline:
+        meta_info = inspect_safetensors_file(ckpt_path)
+        kind = meta_info["kind"]
+        if kind in ("lora_sdxl", "lora_sd15", "lora_lycoris"):
+            raise ValueError(
+                f"Este arquivo é um LoRA ({meta_info['size_mb']} MB), não um Checkpoint Base! "
+                "Cadastre este link na seção de LoRAs da Aba 5 (Biblioteca)."
+            )
+        if not meta_info["compatible_sdxl"] and kind not in ("unknown",):
+            raise ValueError(meta_info["summary"])
+
+        extra_kwargs: Dict[str, Any] = {}
+        if kind == "checkpoint_sdxl_no_clip" or not meta_info["has_clip_l"]:
+            logger.info("Checkpoint sem CLIP-L embutido — carregando text_encoder padrão SDXL 1.0.")
+            extra_kwargs["text_encoder"] = CLIPTextModel.from_pretrained(
+                SDXL_BASE_REPO, subfolder="text_encoder", torch_dtype=self.dtype
+            )
+        if kind == "checkpoint_sdxl_no_clip" or not meta_info["has_clip_g"]:
+            logger.info("Checkpoint sem CLIP-G embutido — carregando text_encoder_2 padrão SDXL 1.0.")
+            extra_kwargs["text_encoder_2"] = CLIPTextModelWithProjection.from_pretrained(
+                SDXL_BASE_REPO, subfolder="text_encoder_2", torch_dtype=self.dtype
+            )
+        if kind in ("checkpoint_sdxl", "checkpoint_sdxl_no_clip") and not meta_info["has_vae"]:
+            logger.info("Checkpoint sem VAE embutido — carregando VAE padrão SDXL 1.0.")
+            extra_kwargs["vae"] = AutoencoderKL.from_pretrained(
+                SDXL_BASE_REPO, subfolder="vae", torch_dtype=self.dtype
+            )
+
+        try:
+            return StableDiffusionXLPipeline.from_single_file(
+                ckpt_path,
+                torch_dtype=self.dtype,
+                use_safetensors=True,
+                **extra_kwargs,
+            )
+        except Exception as exc:
+            err_name = type(exc).__name__
+            if "SingleFileComponentError" in err_name or "CLIPTextModel" in str(exc):
+                logger.warning("Retry com fallback explícito de CLIP/VAE devido a: %s", exc)
+                te1 = extra_kwargs.get("text_encoder") or CLIPTextModel.from_pretrained(
+                    SDXL_BASE_REPO, subfolder="text_encoder", torch_dtype=self.dtype
+                )
+                te2 = extra_kwargs.get("text_encoder_2") or CLIPTextModelWithProjection.from_pretrained(
+                    SDXL_BASE_REPO, subfolder="text_encoder_2", torch_dtype=self.dtype
+                )
+                vae = extra_kwargs.get("vae") or AutoencoderKL.from_pretrained(
+                    SDXL_BASE_REPO, subfolder="vae", torch_dtype=self.dtype
+                )
+                return StableDiffusionXLPipeline.from_single_file(
+                    ckpt_path,
+                    torch_dtype=self.dtype,
+                    use_safetensors=True,
+                    text_encoder=te1,
+                    text_encoder_2=te2,
+                    vae=vae,
+                )
+            raise
 
     def ensure_base_model(self, model_id: str, use_offload: bool) -> StableDiffusionXLPipeline:
         if (
@@ -275,7 +606,9 @@ class StudioEngine:
         if self.pipe is not None:
             del self.pipe
             self.pipe = None
-            self.active_lora = None
+            self.active_lora_signature = None
+            self.active_peft_layers = 0
+            self.active_adapters_desc = "Nenhum"
             self.active_sampler = None
             self.ip_adapter_mode = None
             gc.collect()
@@ -288,11 +621,7 @@ class StudioEngine:
                 if model_id.startswith("http")
                 else model_id
             )
-            pipe = StableDiffusionXLPipeline.from_single_file(
-                ckpt_path,
-                torch_dtype=self.dtype,
-                use_safetensors=True,
-            )
+            pipe = self._load_single_file_with_fallback(ckpt_path)
         else:
             try:
                 pipe = StableDiffusionXLPipeline.from_pretrained(
@@ -318,7 +647,9 @@ class StudioEngine:
         self.model_id = model_id
         self.use_offload = use_offload
         self.active_sampler = None
-        self.active_lora = None
+        self.active_lora_signature = None
+        self.active_peft_layers = 0
+        self.active_adapters_desc = "Nenhum"
         self.ip_adapter_mode = None
         return pipe
 
@@ -349,54 +680,101 @@ class StudioEngine:
         accel_mode: str,
         custom_lora: Optional[str] = None,
         custom_weight: float = 0.8,
-    ):
+        custom_label: str = "",
+    ) -> str:
+        """Suporta multi-adapter simultâneo: Lightning (4p/8p) + LoRA Customizado com validação PEFT."""
         if self.pipe is None:
-            return
-        target = accel_mode if accel_mode in ("lightning_4", "lightning_8") else "none"
-        if custom_lora and custom_lora.strip():
-            target = f"custom::{custom_lora.strip()}::{custom_weight:.2f}"
+            return "Pipeline não carregado."
 
-        if self.active_lora == target:
-            return
+        accel = accel_mode if accel_mode in ("lightning_4", "lightning_8") else "none"
+        lora_src = (custom_lora or "").strip()
+        w_val = round(float(custom_weight), 2)
+        signature = f"accel={accel}|lora={lora_src}|w={w_val}"
+
+        if self.active_lora_signature == signature:
+            return f"Adaptadores mantidos: {self.active_adapters_desc} ({self.active_peft_layers} camadas PEFT)"
 
         try:
             self.pipe.unload_lora_weights()
         except Exception:
             pass
-        self.active_lora = "none"
+        if hasattr(self.pipe, "delete_adapters"):
+            try:
+                self.pipe.delete_adapters(["lightning", "custom"])
+            except Exception:
+                pass
 
-        if target == "none":
-            return
+        self.active_lora_signature = "accel=none|lora=|w=0.0"
+        self.active_peft_layers = 0
+        self.active_adapters_desc = "Nenhum"
 
-        if target == "lightning_4":
-            logger.info("Baixando/ativando SDXL-Lightning 4-Step LoRA")
+        adapter_names: List[str] = []
+        adapter_weights: List[float] = []
+        desc_parts: List[str] = []
+
+        if accel == "lightning_4":
+            logger.info("Carregando adaptador SDXL-Lightning 4-Step")
             self.pipe.load_lora_weights(
                 "ByteDance/SDXL-Lightning",
                 weight_name="sdxl_lightning_4step_lora.safetensors",
+                adapter_name="lightning",
             )
-            self.active_lora = "lightning_4"
-        elif target == "lightning_8":
-            logger.info("Baixando/ativando SDXL-Lightning 8-Step LoRA")
+            adapter_names.append("lightning")
+            adapter_weights.append(1.0)
+            desc_parts.append("Lightning 4p (1.0)")
+        elif accel == "lightning_8":
+            logger.info("Carregando adaptador SDXL-Lightning 8-Step")
             self.pipe.load_lora_weights(
                 "ByteDance/SDXL-Lightning",
                 weight_name="sdxl_lightning_8step_lora.safetensors",
+                adapter_name="lightning",
             )
-            self.active_lora = "lightning_8"
-        elif target.startswith("custom::"):
-            source = custom_lora.strip()
-            logger.info("Carregando LoRA customizado: %s (peso %.2f)", source, custom_weight)
-            if source.startswith("http"):
+            adapter_names.append("lightning")
+            adapter_weights.append(1.0)
+            desc_parts.append("Lightning 8p (1.0)")
+
+        if lora_src:
+            if lora_src.startswith("http"):
                 local_path = download_with_curl(
-                    source, LORA_CACHE_DIR, civitai_token=self.civitai_token
+                    lora_src, LORA_CACHE_DIR, civitai_token=self.civitai_token
                 )
-                self.pipe.load_lora_weights(local_path, adapter_name="custom")
             else:
-                self.pipe.load_lora_weights(source, adapter_name="custom")
-            self.pipe.set_adapters(["custom"], adapter_weights=[float(custom_weight)])
-            self.active_lora = target
+                local_path = lora_src
+
+            if os.path.isfile(local_path) and local_path.endswith(".safetensors"):
+                meta_info = inspect_safetensors_file(local_path)
+                if meta_info["kind"] in ("checkpoint_sdxl", "checkpoint_sdxl_no_clip", "checkpoint_sd15"):
+                    raise ValueError(
+                        f"Este arquivo é um Checkpoint Base ({meta_info['size_mb']} MB), não um LoRA! "
+                        "Cadastre-o na seção de Checkpoints da Aba 5 (Biblioteca)."
+                    )
+                if not meta_info["compatible_sdxl"] and meta_info["kind"] != "unknown":
+                    raise ValueError(meta_info["summary"])
+
+            logger.info("Carregando LoRA customizado: %s (peso %.2f)", local_path, w_val)
+            self.pipe.load_lora_weights(local_path, adapter_name="custom")
+            adapter_names.append("custom")
+            adapter_weights.append(w_val)
+            label_show = custom_label or os.path.basename(local_path)
+            desc_parts.append(f"{label_show} ({w_val})")
+
+        if adapter_names:
+            self.pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
+            if hasattr(self.pipe, "enable_lora"):
+                self.pipe.enable_lora()
+            self.active_peft_layers = self._count_active_peft_layers()
+            self.active_adapters_desc = " + ".join(desc_parts)
+            if self.active_peft_layers == 0:
+                raise RuntimeError(
+                    "O LoRA foi baixado, mas 0 camadas PEFT foram injetadas no modelo base. "
+                    "Verifique se o LoRA é compatível com a arquitetura SDXL."
+                )
+
+        self.active_lora_signature = signature
+        logger.info("Adaptadores ativos: %s (%d camadas PEFT)", self.active_adapters_desc, self.active_peft_layers)
+        return f"Ativo: {self.active_adapters_desc} ({self.active_peft_layers} camadas PEFT)"
 
     def ensure_ip_adapter(self, mode: Optional[str], scale: float = 0.65):
-        """mode: None (descarrega), 'face' (Plus-Face ViT-H) ou 'plus' (Objeto/Estilo ViT-H)."""
         if self.pipe is None:
             return
 
@@ -561,16 +939,12 @@ def prepare_sdxl_image(img: Image.Image, max_side: int = 1024) -> Image.Image:
 
 
 def extract_editor_image_and_mask(editor_val) -> Tuple[Optional[Image.Image], Optional[Image.Image]]:
-    """Extrai imagem base RGB e mascara binaria L a partir do gr.ImageEditor."""
     if editor_val is None:
         return None, None
-
     if isinstance(editor_val, Image.Image):
         return editor_val.convert("RGB"), None
-
     if isinstance(editor_val, np.ndarray):
         return Image.fromarray(editor_val).convert("RGB"), None
-
     if not isinstance(editor_val, dict):
         return None, None
 
@@ -590,10 +964,7 @@ def extract_editor_image_and_mask(editor_val) -> Tuple[Optional[Image.Image], Op
     for layer in layers:
         if layer is None:
             continue
-        if isinstance(layer, np.ndarray):
-            layer_img = Image.fromarray(layer)
-        else:
-            layer_img = layer
+        layer_img = Image.fromarray(layer) if isinstance(layer, np.ndarray) else layer
         layer_rgba = layer_img.convert("RGBA").resize((w, h), Image.NEAREST)
         alpha = np.array(layer_rgba.split()[-1], dtype=np.uint8)
         mask_arr = np.maximum(mask_arr, np.where(alpha > 10, 255, 0).astype(np.uint8))
@@ -651,7 +1022,6 @@ def auto_crop_reference_face(pil_img: Image.Image) -> Image.Image:
 
 
 def create_zone_mask(width: int, height: int, layout: str, zone: str) -> Image.Image:
-    """Cria mascara suave (com gradiente de transicao) para composicao multi-sujeito."""
     mask = np.zeros((height, width), dtype=np.uint8)
     if layout == "left_right":
         if zone == "A":
@@ -668,7 +1038,7 @@ def create_zone_mask(width: int, height: int, layout: str, zone: str) -> Image.I
             x1, x2 = int(width * 0.25), int(width * 0.75)
             y1, y2 = int(height * 0.25), int(height * 0.92)
             mask[y1:y2, x1:x2] = 0
-    else:  # top_bottom
+    else:
         if zone == "A":
             mask[: int(height * 0.56), :] = 255
         else:

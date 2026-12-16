@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Segredos e ambiente local
+.env
+.env.*
+*.key
+
+# Modelos, caches, bibliotecas pessoais e saidas pesadas
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.zip
+studio_cache/
+studio_outputs/
+studio_library.json
+*.log

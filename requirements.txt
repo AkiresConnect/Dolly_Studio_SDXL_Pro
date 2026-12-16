@@ -6,3 +6,4 @@ peft
 gradio
 omegaconf
 opencv-python-headless
+deep-translator
