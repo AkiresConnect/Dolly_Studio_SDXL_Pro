@@ -470,19 +470,28 @@ class StudioEngine:
             return "Não configurado (opcional — configure em Colab Secrets ou na Aba 6)"
         return f"Configurado (***{tok[-4:]})" if len(tok) >= 4 else "Configurado"
 
-    def _count_active_peft_layers(self) -> int:
+    def _count_active_peft_layers(self, adapter_name: Optional[str] = None) -> Dict[str, int]:
+        counts = {"unet": 0, "te1": 0, "te2": 0, "total": 0}
         if self.pipe is None:
-            return 0
-        total = 0
-        for comp_name in ("unet", "text_encoder", "text_encoder_2"):
-            comp = getattr(self.pipe, comp_name, None)
+            return counts
+        comp_map = (("unet", "unet"), ("text_encoder", "te1"), ("text_encoder_2", "te2"))
+        for attr_name, key_name in comp_map:
+            comp = getattr(self.pipe, attr_name, None)
             if comp is None:
                 continue
             for _, mod in comp.named_modules():
                 lora_a = getattr(mod, "lora_A", None)
-                if isinstance(lora_a, dict) and len(lora_a) > 0:
-                    total += 1
-        return total
+                if lora_a is None:
+                    continue
+                if isinstance(lora_a, (dict, torch.nn.ModuleDict)):
+                    if adapter_name is None:
+                        matched = len(lora_a) > 0
+                    else:
+                        matched = adapter_name in lora_a
+                    if matched:
+                        counts[key_name] += 1
+                        counts["total"] += 1
+        return counts
 
     def get_status_text(self) -> str:
         alloc = torch.cuda.memory_allocated(0) / (1024 ** 3)
@@ -762,13 +771,50 @@ class StudioEngine:
             self.pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
             if hasattr(self.pipe, "enable_lora"):
                 self.pipe.enable_lora()
-            self.active_peft_layers = self._count_active_peft_layers()
+
+            total_counts = self._count_active_peft_layers()
+            custom_counts = (
+                self._count_active_peft_layers("custom")
+                if "custom" in adapter_names
+                else {"unet": 0, "te1": 0, "te2": 0, "total": 0}
+            )
+            active_registered = []
+            if hasattr(self.pipe, "get_active_adapters"):
+                try:
+                    active_registered = list(self.pipe.get_active_adapters() or [])
+                except Exception:
+                    active_registered = []
+
+            self.active_peft_layers = total_counts["total"]
             self.active_adapters_desc = " + ".join(desc_parts)
-            if self.active_peft_layers == 0:
-                raise RuntimeError(
-                    "O LoRA foi baixado, mas 0 camadas PEFT foram injetadas no modelo base. "
-                    "Verifique se o LoRA é compatível com a arquitetura SDXL."
+
+            if "custom" in adapter_names and custom_counts["total"] == 0 and "custom" not in active_registered:
+                sample_keys = []
+                if lora_src:
+                    cand_path = (
+                        download_with_curl(lora_src, LORA_CACHE_DIR, civitai_token=self.civitai_token)
+                        if lora_src.startswith("http")
+                        else lora_src
+                    )
+                    if os.path.isfile(cand_path) and cand_path.endswith(".safetensors"):
+                        try:
+                            with safe_open(cand_path, framework="pt", device="cpu") as sf:
+                                sample_keys = list(sf.keys())[:10]
+                        except Exception:
+                            pass
+                logger.error(
+                    "LoRA custom com 0 camadas PEFT injetadas. Amostra de chaves: %s", sample_keys
                 )
+                raise RuntimeError(
+                    "O LoRA foi baixado, mas nenhuma camada PEFT foi injetada no modelo base "
+                    "(verifique studio.log para as chaves do arquivo)."
+                )
+
+            if "custom" in adapter_names:
+                detail = (
+                    f"UNet: {custom_counts['unet']}, TE1: {custom_counts['te1']}, TE2: {custom_counts['te2']}"
+                )
+                self.active_adapters_desc = f"{self.active_adapters_desc} [{detail}]"
 
         self.active_lora_signature = signature
         logger.info("Adaptadores ativos: %s (%d camadas PEFT)", self.active_adapters_desc, self.active_peft_layers)
