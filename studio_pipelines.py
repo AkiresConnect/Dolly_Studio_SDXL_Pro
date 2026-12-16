@@ -1,4 +1,6 @@
 import math
+from concurrent.futures import ThreadPoolExecutor, wait
+from studio_download import monitor, report
 import random
 import time
 import traceback
@@ -11,7 +13,8 @@ from PIL import Image, ImageDraw, ImageFilter
 from studio_core import (
     ANATOMY_NEGATIVE_BOOST,
     RESOLUTIONS,
-    STOP_EVENT,
+    start_job,
+    finish_job,
     StudioEngine,
     auto_crop_reference_face,
     build_prompt_kwargs,
@@ -39,25 +42,73 @@ def _safe_inpaint_steps(steps: int, strength: float) -> int:
     return max(int(steps), math.ceil(3 / s))
 
 
-def _resolve_profile_params(
-    quality_profile: str,
-    manual_accel: str,
-    manual_sampler: str,
-    manual_steps: int,
-    manual_cfg: float,
-    manual_face_fix: bool,
-) -> Tuple[str, str, int, float, bool]:
-    if quality_profile == "turbo_4":
-        return "lightning_4", "euler_trailing", 4, 1.8, False
-    if quality_profile == "fast_8":
-        return "lightning_8", "euler_trailing", 8, 2.0, False
-    if quality_profile == "balanced":
-        return "none", "dpmpp_2m_karras", 28, 5.5, False
-    if quality_profile == "quality":
-        return "none", "dpmpp_sde_karras", 38, 5.5, True
-    eff_sampler = "euler_trailing" if manual_accel in ("lightning_4", "lightning_8") else manual_sampler
-    eff_cfg = min(float(manual_cfg), 2.5) if manual_accel in ("lightning_4", "lightning_8") else float(manual_cfg)
-    return manual_accel, eff_sampler, int(manual_steps), eff_cfg, bool(manual_face_fix)
+PROFILES = {
+    "turbo_4": ("lightning_4", "euler_trailing", 4, 0.0, False),
+    "fast_8": ("lightning_8", "euler_trailing", 8, 0.0, False),
+    "preview": ("none", "dpmpp_2m_karras", 16, 5.0, False),
+    "balanced": ("none", "dpmpp_2m_karras", 28, 5.5, False),
+    "quality": ("none", "dpmpp_sde_karras", 38, 5.5, True),
+}
+
+
+def _resolve_profile_params(quality_profile, manual_accel, manual_sampler, manual_steps, manual_cfg, manual_face_fix):
+    if quality_profile in PROFILES:
+        return PROFILES[quality_profile]
+    if quality_profile != "manual":
+        raise ValueError("Perfil desconhecido. Selecione um perfil válido.")
+    if manual_accel in ("lightning_4", "lightning_8"):
+        return PROFILES["turbo_4" if manual_accel == "lightning_4" else "fast_8"]
+    return "none", manual_sampler, int(manual_steps), float(manual_cfg), bool(manual_face_fix)
+
+
+def profile_summary(*args):
+    accel, sampler, steps, cfg, fix = _resolve_profile_params(*args)
+    note = " · Negativo inativo com CFG ≤ 1" if cfg <= 1 else ""
+    return (f"**{steps} passos** · CFG {cfg:g} · {sampler} · "
+            f"{accel if accel != 'none' else 'SDXL'} · Face Fix {'sim' if fix else 'não'}{note}")
+
+
+def translate_creation(blocks, mode):
+    if mode == "pt":
+        return translate_batch_pt_en(blocks[:3], force=True) + blocks[3:]
+    if mode == "auto" or mode is True:
+        return translate_batch_pt_en(blocks)
+    return blocks
+
+
+def token_summary(stats, cfg=None):
+    limit = stats["max_tokens"]
+    kind = "Estimativa" if stats["estimated"] else "Tokens"
+    msg = f"**{kind}** · Positivo {stats['pos']}/{limit} · Negativo {stats['neg']}/{limit}"
+    for key, label in (("pos", "positivo"), ("neg", "negativo")):
+        if key == "neg" and cfg is not None and cfg <= 1:
+            msg += " · Negativo inativo"
+        elif stats[key] > limit:
+            msg += f" · ⚠ Excesso no {label} de {stats[key]-limit} tokens"
+    return msg
+
+
+def resolve_mix(primary_id, values):
+    primary = LIBRARY.get_lora(primary_id)
+    if not primary:
+        return []
+    sources = {primary["source"]}
+    selected = []
+    for lid, weight, triggers in zip(values[::3], values[1::3], values[2::3], strict=True):
+        item = LIBRARY.get_lora(lid)
+        if not item:
+            continue
+        if item["source"] in sources:
+            raise ValueError(f"LoRA repetido na combinação: {item['name']}. Escolha outro ou desative o repetido.")
+        sources.add(item["source"])
+        selected.append(dict(item, weight=round(float(weight), 3), use_triggers=bool(triggers)))
+    return selected
+
+
+def mix_triggers(primary, enabled, extras):
+    tags = [primary["trigger_words"]] if primary and enabled else []
+    tags.extend(item["trigger_words"] for item in extras if item["use_triggers"])
+    return ", ".join(tag for tag in tags if tag)
 
 
 def _prepare_model_and_lora(
@@ -69,6 +120,7 @@ def _prepare_model_and_lora(
     use_offload: bool,
     use_vae_fp16_fix: bool = False,
     keep_ip_adapter: bool = False,
+    extras=(),
 ):
     ckpt = LIBRARY.get_checkpoint(ckpt_id)
     lora = LIBRARY.get_lora(lora_id)
@@ -81,10 +133,61 @@ def _prepare_model_and_lora(
         accel_mode=accel_mode,
         custom_lora=lora["source"] if lora else None,
         custom_weight=float(lora_weight) if lora else 0.85,
-        custom_label=lora["name"] if lora else "",
+        custom_label=lora["name"] if lora else "", extras=extras,
     )
+    report("Configurando sampler e finalizando a carga")
     ENGINE.apply_scheduler(sampler_key)
     return pipe, ckpt, lora, lora_info_msg
+
+
+def load_with_status(cancel, *args):
+    """A fila continua ocupada até o fim da carga, mesmo se o navegador sair."""
+    latest = ["Verificando modelo e cache", None]
+    def notify(msg, fraction):
+        latest[:] = [msg, fraction]
+        if fraction is None or fraction == 1:
+            ui_log(msg)
+
+    def prepare():
+        with monitor(cancel, notify):
+            return _prepare_model_and_lora(*args)
+
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        task = worker.submit(prepare)
+        try:
+            while not task.done():
+                elapsed = int(time.monotonic()-start)
+                msg, fraction = latest
+                if fraction is not None:
+                    msg += f" · {fraction:.0%}"
+                if cancel.is_set():
+                    msg = "Cancelando após a operação em curso"
+                yield f"{msg} · {elapsed}s"
+                wait([task], timeout=.8)
+            return task.result()
+        finally:
+            if not task.done():
+                cancel.set()
+
+
+def preload_creation(ckpt, lora, weight, profile, accel, sampler, steps, cfg, face, offload, vae,
+                     lora_2="none", weight_2=.85, triggers_2=True, lora_3="none", weight_3=.85, triggers_3=True, lora_4="none", weight_4=.85, triggers_4=True,
+                     request: gr.Request = None):
+    session = getattr(request, "session_hash", None)
+    cancel = start_job(session)
+    try:
+        accel, sampler, *_ = _resolve_profile_params(profile, accel, sampler, steps, cfg, face)
+        extras = resolve_mix(lora, (lora_2, weight_2, triggers_2, lora_3, weight_3, triggers_3, lora_4, weight_4, triggers_4))
+        label = LIBRARY.get_checkpoint(ckpt)["name"].split(" (")[0]
+        for msg in load_with_status(cancel, ckpt, lora, weight, accel, sampler, offload, vae, False, extras):
+            yield f"{label} · {msg}", get_recent_logs()
+        yield "Carga cancelada." if cancel.is_set() else f"{label} pronto · {ENGINE.active_adapters_desc}", get_recent_logs()
+    except Exception as exc:
+        ui_log(f"Carga interrompida. {exc}", "ERROR")
+        yield str(exc)[:300], get_recent_logs()
+    finally:
+        finish_job(session, cancel)
 
 
 def _make_step_callback(
@@ -94,6 +197,7 @@ def _make_step_callback(
     total_steps: int,
     step_start_ts: float,
     label: str = "Imagem",
+    cancel_event=None,
 ):
     def _callback(pipe_ref, step_idx, timestep, callback_kwargs):
         cur_step = step_idx + 1
@@ -107,7 +211,7 @@ def _make_step_callback(
                 min(max(frac, 0.02), 0.99),
                 desc=f"{label} {img_idx + 1}/{total_imgs} — Passo {cur_step}/{total_steps} ({sec_per_it:.1f}s/it • ~{eta:.0f}s restantes)",
             )
-        if STOP_EVENT.is_set():
+        if cancel_event is not None and cancel_event.is_set():
             pipe_ref._interrupt = True
         return callback_kwargs
 
@@ -127,10 +231,12 @@ def build_preview_prompt(
     negative_base,
     anatomy_boost,
     use_family_tags,
+    lora_2="none", weight_2=.85, triggers_2=True, lora_3="none", weight_3=.85, triggers_3=True, lora_4="none", weight_4=.85, triggers_4=True,
 ) -> Tuple[str, str, str, str]:
     """Monta e traduz a prévia editável sem iniciar geração na GPU."""
     ckpt = LIBRARY.get_checkpoint(ckpt_id)
     lora = LIBRARY.get_lora(lora_id)
+    extras = resolve_mix(lora_id, (lora_2, weight_2, triggers_2, lora_3, weight_3, triggers_3, lora_4, weight_4, triggers_4))
     pos, neg = compose_structured_prompt(
         character_text=character_prompt,
         scene_action_text=scene_action_prompt,
@@ -138,20 +244,17 @@ def build_preview_prompt(
         positive_tech_text=positive_tech_prompt,
         negative_base=negative_base,
         checkpoint_family=ckpt["family"],
-        lora_triggers=lora["trigger_words"] if lora else "",
-        use_lora_triggers=bool(auto_triggers),
+        lora_triggers=mix_triggers(lora, auto_triggers, extras),
+        use_lora_triggers=True,
         use_family_tags=bool(use_family_tags),
         translate_pt_en=bool(translate_pt),
-        batch_translator_fn=translate_batch_pt_en,
+        batch_translator_fn=lambda blocks: translate_creation(blocks, translate_pt),
         style_key=style_assist_key,
         anatomy_boost=bool(anatomy_boost),
         anatomy_boost_text=ANATOMY_NEGATIVE_BOOST,
     )
-    stats = estimate_prompt_tokens(ENGINE.pipe, pos, neg)
-    badge = (
-        f"**Tokens:** Positivo `{stats['pos']}` | Negativo `{stats['neg']}` | "
-        f"`{stats['chunks']}` bloco(s) CLIP (máx. `{stats['max_tokens']}` tokens sem corte)"
-    )
+    active = ENGINE.pipe if ENGINE.model_id == ckpt["source"] else None
+    badge = token_summary(estimate_prompt_tokens(active, pos, neg))
     return pos, neg, badge, get_recent_logs()
 
 
@@ -163,6 +266,7 @@ def refine_faces_in_image(
     cfg: float,
     seed: int,
     face_strength: float = 0.38,
+    cancel_event=None,
 ) -> Tuple[Image.Image, int]:
     boxes = detect_faces_boxes(img)
     if not boxes:
@@ -174,7 +278,10 @@ def refine_faces_in_image(
     face_prompt = f"detailed realistic face, clear natural eyes, sharp focus, authentic skin texture, {prompt[:180]}"
     eff_steps = _safe_inpaint_steps(min(int(steps), 24), face_strength)
 
+    count = 0
     for idx, (x, y, w, h) in enumerate(boxes):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         cx, cy = x + w // 2, y + h // 2
         side = int(max(w, h) * 1.9)
         half = side // 2
@@ -211,7 +318,8 @@ def refine_faces_in_image(
         blended = Image.composite(refined, crop, mask_blur).resize((cw, ch), Image.LANCZOS)
         result.paste(blended, (x1, y1))
 
-    return result, len(boxes)
+        count += 1
+    return result, count
 
 
 def run_txt2img(
@@ -248,9 +356,14 @@ def run_txt2img(
     img_quality,
     use_offload,
     use_vae_fp16_fix,
+    compare_lora=False,
+    lora_2="none", weight_2=.85, triggers_2=True, lora_3="none", weight_3=.85, triggers_3=True, lora_4="none", weight_4=.85, triggers_4=True,
     progress=gr.Progress(track_tqdm=False),
+    request: gr.Request = None,
 ) -> Generator:
-    STOP_EVENT.clear()
+    session = getattr(request, "session_hash", None)
+    cancel = start_job(session)
+    t_start = time.time()
     gallery_items = []
     batch_meta = []
     final_prompt = (edited_pos_prompt or "").strip()
@@ -261,6 +374,11 @@ def run_txt2img(
         ckpt = LIBRARY.get_checkpoint(ckpt_id)
         lora = LIBRARY.get_lora(lora_id)
 
+        extras = resolve_mix(lora_id, (lora_2, weight_2, triggers_2, lora_3, weight_3, triggers_3, lora_4, weight_4, triggers_4))
+        if compare_lora and not lora:
+            raise ValueError("Selecione um LoRA para comparar pesos.")
+        if use_edited_final and not final_prompt:
+            raise ValueError("Preencha o positivo final ou desative o uso do prompt editado.")
         if bool(use_edited_final) and final_prompt:
             ui_log("Usando Prompt Final editado manualmente pelo usuário.")
         else:
@@ -279,7 +397,7 @@ def run_txt2img(
                 )
                 return
 
-            progress(0.02, desc="Montando e traduzindo prompt...")
+            yield [], "Preparando texto…" if translate_pt == "off" else "Montando e traduzindo o prompt…", [], final_prompt, final_negative, "", get_recent_logs()
             final_prompt, final_negative = compose_structured_prompt(
                 character_text=character_prompt,
                 scene_action_text=scene_action_prompt,
@@ -287,11 +405,11 @@ def run_txt2img(
                 positive_tech_text=positive_tech_prompt,
                 negative_base=negative_base,
                 checkpoint_family=ckpt["family"],
-                lora_triggers=lora["trigger_words"] if lora else "",
-                use_lora_triggers=bool(auto_triggers),
+                lora_triggers=mix_triggers(lora, auto_triggers, extras),
+                use_lora_triggers=True,
                 use_family_tags=bool(use_family_tags),
                 translate_pt_en=bool(translate_pt),
-                batch_translator_fn=translate_batch_pt_en,
+                batch_translator_fn=lambda blocks: translate_creation(blocks, translate_pt),
                 style_key=style_assist_key,
                 anatomy_boost=bool(anatomy_boost),
                 anatomy_boost_text=ANATOMY_NEGATIVE_BOOST,
@@ -306,33 +424,44 @@ def run_txt2img(
         else:
             width, height = RESOLUTIONS.get(res_key, (1024, 1024))
 
-        progress(0.06, desc=f"Carregando {ckpt['name']}...")
-        yield (
-            [],
-            f"Preparando {ckpt['name']} (perfil={quality_profile})...",
-            [],
-            final_prompt,
-            final_negative,
-            token_badge,
-            get_recent_logs(),
-        )
-
-        pipe, ckpt, lora, lora_msg = _prepare_model_and_lora(
-            ckpt_id, lora_id, lora_weight, accel_mode, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix)
-        )
+        if cancel.is_set():
+            raise InterruptedError("Geração cancelada.")
+        first_weight = .4 if compare_lora else lora_weight
+        preparation = load_with_status(cancel, ckpt_id, lora_id, first_weight, accel_mode, eff_sampler,
+                                       bool(use_offload), bool(use_vae_fp16_fix), False, extras)
+        while True:
+            try:
+                msg = next(preparation)
+            except StopIteration as done:
+                pipe, ckpt, lora, lora_msg = done.value
+                break
+            yield [], msg, [], final_prompt, final_negative, "", get_recent_logs()
 
         stats = estimate_prompt_tokens(pipe, final_prompt, final_negative)
-        token_badge = (
-            f"**Tokens:** Positivo `{stats['pos']}` | Negativo `{stats['neg']}` | "
-            f"`{stats['chunks']}` bloco(s) CLIP (máx. `{stats['max_tokens']}` tokens sem corte)"
-        )
+        token_badge = token_summary(stats, eff_cfg)
+        if stats["estimated"]:
+            raise ValueError("Não foi possível contar os tokens do modelo. Confira os encoders CLIP.")
+        if max(stats["pos"], stats["neg"] if eff_cfg > 1 else 0) > stats["max_tokens"]:
+            raise ValueError(f"{token_badge}. Reduza o texto para gerar sem cortes.")
+        if cancel.is_set():
+            yield [], "Cancelado antes da geração.", [], final_prompt, final_negative, token_badge, get_recent_logs()
+            return
 
         progress(0.12, desc=f"Codificando prompt ({stats['pos']} tokens / {stats['chunks']} bloco(s))...")
         seed_val = int(seed) if seed is not None else -1
         base_seed = seed_val if seed_val >= 0 else random.randint(0, 2**31 - 1)
-        total = int(num_images)
+        total = 3 if compare_lora else int(num_images)
         p_kwargs = build_prompt_kwargs(pipe, final_prompt, final_negative, eff_cfg)
-        t_start = time.time()
+        if total > 1 and not compare_lora and "prompt" in p_kwargs:
+            with torch.inference_mode():
+                pos, neg, pooled, neg_pooled = pipe.encode_prompt(
+                    **p_kwargs, do_classifier_free_guidance=eff_cfg > 1
+                )
+            p_kwargs = dict(prompt_embeds=pos, pooled_prompt_embeds=pooled)
+            if eff_cfg > 1:
+                p_kwargs.update(negative_prompt_embeds=neg, negative_pooled_prompt_embeds=neg_pooled)
+        prep_time = time.time() - t_start
+        ui_log(f"Preparação em {prep_time:.1f}s. {eff_sampler}, CFG {eff_cfg}, {eff_steps} passos.")
 
         yield (
             gallery_items,
@@ -345,7 +474,7 @@ def run_txt2img(
         )
 
         for i in range(total):
-            if STOP_EVENT.is_set():
+            if cancel.is_set():
                 ui_log(f"Lote interrompido pelo usuário após {len(gallery_items)}/{total} imagens.")
                 yield (
                     gallery_items,
@@ -358,11 +487,16 @@ def run_txt2img(
                 )
                 return
 
-            cur_seed = base_seed + i
+            cur_seed = base_seed if compare_lora else base_seed + i
+            if compare_lora:
+                lora_weight = (.4, .7, 1.0)[i]
+                if i:
+                    lora_msg = ENGINE.ensure_lora(accel_mode, lora["source"], lora_weight, lora["name"], extras)
+                    p_kwargs = build_prompt_kwargs(pipe, final_prompt, final_negative, eff_cfg)
             t_img = time.time()
-            gen = torch.Generator(device="cuda").manual_seed(cur_seed)
+            gen = torch.Generator(device=ENGINE.device).manual_seed(cur_seed)
             pipe._interrupt = False
-            step_cb = _make_step_callback(progress, i, total, eff_steps, t_img, label="Imagem")
+            step_cb = _make_step_callback(progress, i, total, eff_steps, t_img, label="Imagem", cancel_event=cancel)
 
             with torch.inference_mode():
                 out_pipe = pipe(
@@ -376,7 +510,7 @@ def run_txt2img(
                     **p_kwargs,
                 )
 
-            if STOP_EVENT.is_set() or getattr(pipe, "_interrupt", False):
+            if cancel.is_set() or getattr(pipe, "_interrupt", False):
                 ui_log("Geração interrompida no meio dos passos pelo usuário.")
                 yield (
                     gallery_items,
@@ -395,10 +529,25 @@ def run_txt2img(
             if eff_face_fix:
                 progress((i + 0.96) / total, desc=f"Refinando rostos na imagem {i + 1}/{total}...")
                 img, faces_fixed = refine_faces_in_image(
-                    img, final_prompt, final_negative, eff_steps, eff_cfg, cur_seed, float(face_strength)
+                    img, final_prompt, final_negative, eff_steps, eff_cfg, cur_seed, float(face_strength), cancel
                 )
 
+            if cancel.is_set():
+                yield gallery_items, "Refino cancelado.", batch_meta, final_prompt, final_negative, token_badge, get_recent_logs()
+                return
             meta = {
+                "sampler": eff_sampler,
+                "acceleration": accel_mode,
+                "face_fix": eff_face_fix,
+                "face_strength": float(face_strength),
+                "negative_active": eff_cfg > 1,
+                "offload": ENGINE.use_offload,
+                "vae_fp16_fix": ENGINE.use_vae_fp16_fix,
+                "loras": [
+                    {key: item[key] for key in ("id", "name", "family", "weight", "use_triggers")}
+                    for item in ([dict(lora, weight=float(lora_weight), use_triggers=bool(auto_triggers))] if lora else []) + extras
+                ],
+                "lora_source": lora["source"] if lora else None,
                 "mode": "txt2img",
                 "checkpoint": ckpt["name"],
                 "checkpoint_family": ckpt["family"],
@@ -426,18 +575,20 @@ def run_txt2img(
                 "faces_fixed": faces_fixed,
             }
             path = save_output_image(
-                img, ENGINE.output_dir, f"img_{int(time.time())}", cur_seed, img_format, int(img_quality), meta
+                img, ENGINE.output_dir, f"img_{time.time_ns()}", cur_seed, img_format, int(img_quality), meta
             )
             elapsed_img = time.time() - t_img
             caption = f"Seed: {cur_seed} | {elapsed_img:.1f}s" + (
                 f" | Rostos: {faces_fixed}" if faces_fixed else ""
             )
+            if compare_lora:
+                caption = f"LoRA {lora_weight:.2f} · {caption}"
             gallery_items.append((path, caption))
             batch_meta.append({"path": path, "seed": cur_seed})
 
             status = (
                 f"Gerada {i + 1}/{total} ({time.time() - t_start:.1f}s total) | Seed: {cur_seed} | "
-                f"{width}x{height} | {lora_msg}"
+                f"{width}x{height} | {eff_steps}p CFG {eff_cfg:g} {eff_sampler} | {lora_msg}"
             )
             ui_log(f"Imagem {i + 1}/{total} concluída em {elapsed_img:.1f}s (seed {cur_seed}).")
             yield (
@@ -452,12 +603,14 @@ def run_txt2img(
 
         progress(1.0, desc="Concluído!")
 
+    except InterruptedError as exc:
+        yield gallery_items, str(exc), batch_meta, final_prompt, final_negative, token_badge, get_recent_logs()
     except torch.cuda.OutOfMemoryError:
         ENGINE.unload_all()
         ui_log("ERRO DE VRAM (OOM) — modelos descarregados.", "ERROR")
         yield (
             gallery_items,
-            "ERRO DE VRAM (OOM): Ative 'Economizar VRAM (CPU Offload)' na Aba 6 e tente novamente.",
+            "ERRO DE VRAM (OOM): Reduza a resolução ou ative CPU Offload na Aba 6.",
             batch_meta,
             final_prompt,
             final_negative,
@@ -467,9 +620,11 @@ def run_txt2img(
     except Exception as exc:
         tb = traceback.format_exc()
         ui_log(f"ERRO Txt2Img: {type(exc).__name__}: {exc}", "ERROR")
+        if not isinstance(exc, ValueError):
+            print(tb, flush=True)
         yield (
             gallery_items,
-            f"ERRO: {type(exc).__name__}: {exc}\n\n{tb[-700:]}",
+            f"{type(exc).__name__} · {str(exc)[:360]}",
             batch_meta,
             final_prompt,
             final_negative,
@@ -477,6 +632,7 @@ def run_txt2img(
             get_recent_logs(),
         )
     finally:
+        finish_job(session, cancel)
         torch.cuda.empty_cache()
 
 

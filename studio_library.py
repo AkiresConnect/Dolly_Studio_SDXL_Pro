@@ -2,7 +2,12 @@ import json
 import os
 import re
 import time
-import zipfile
+import copy
+from pathlib import Path
+import uuid
+from html import escape
+from studio_storage import (FORMAT, RECIPE_FIELDS, MIX_DEFAULTS, atomic_write, encode,
+                            merge, read_backup, validate, write_zip)
 from typing import Any, Dict, List, Optional, Tuple
 
 from studio_core import (
@@ -54,7 +59,7 @@ LORA_FAMILY_CHOICES = ["Auto (detectar do arquivo)", "SDXL 1.0", "Illustrious", 
 
 def _slugify(text: str, prefix: str) -> str:
     clean = re.sub(r"[^a-zA-Z0-9]+", "_", (text or "").strip().lower()).strip("_")
-    return f"{prefix}_{clean[:28]}_{int(time.time()) % 10000}" if clean else f"{prefix}_{int(time.time())}"
+    return f"{prefix}_{clean[:28]}_{uuid.uuid4().hex[:12]}"
 
 
 def evaluate_compatibility(ckpt_family: str, lora_family: str, lora_name: str = "") -> Tuple[str, str]:
@@ -88,7 +93,7 @@ def evaluate_compatibility(ckpt_family: str, lora_family: str, lora_name: str = 
     return (
         "partial",
         f"**Compatibilidade:** 🟡 **FAMÍLIAS CRUZADAS** — Checkpoint **`[{cf}]`** + LoRA **{lora_name} `[{lf}]`**. "
-        f"Vai carregar sem erro, mas o traço/fidelidade melhora bastante usando um Checkpoint **`{lf}`**.",
+        f"Teste a fidelidade também com um checkpoint **`{lf}`**.",
     )
 
 
@@ -105,42 +110,51 @@ class StudioLibrary:
 
     def _default_data(self) -> Dict[str, Any]:
         return {
-            "version": 3.1,
+            "version": 3.3, "format": FORMAT, "recipes": {},
             "checkpoints": [dict(c) for c in BUILTIN_CHECKPOINTS],
             "loras": [],
             "positive_presets": dict(DEFAULT_POSITIVE_PRESETS),
         }
 
     def _load_or_init(self):
-        path_to_read = self.storage_path
-        if not os.path.exists(path_to_read) and os.path.exists(DRIVE_LIBRARY_FILE):
-            path_to_read = DRIVE_LIBRARY_FILE
-
-        if os.path.exists(path_to_read):
-            try:
-                with open(path_to_read, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                self._apply_loaded_data(data)
-                self._write_backup_zip()
-                return
-            except Exception as exc:
-                ui_log(f"Erro ao ler biblioteca ({exc}); iniciando padrão.", "WARNING")
-
-        self._apply_loaded_data(self._default_data())
-        self.save()
+        self.sync_status = "Biblioteca local. Baixe o ZIP antes de encerrar o Colab."
+        self.drive_path = DRIVE_LIBRARY_FILE if (
+            self.storage_path == LOCAL_LIBRARY_FILE and os.path.isdir(os.path.dirname(DRIVE_OUTPUT_DIR))
+        ) else None
+        self.protected = set()
+        valid = []
+        for path in (self.storage_path, self.drive_path):
+            if path and os.path.exists(path):
+                try:
+                    data = read_backup(path)
+                    valid.append((os.path.getmtime(path), data))
+                except Exception as exc:
+                    self.protected.add(path)
+                    ui_log(f"Biblioteca preservada sem alteração em {path}: {exc}", "WARNING")
+        chosen = max(valid, key=lambda x: x[0])[1] if valid else self._default_data()
+        self._apply_loaded_data(chosen)
+        self._committed = copy.deepcopy(self.payload())
+        if self.drive_path:
+            self.sync_status = "Drive montado. Alterações da biblioteca serão gravadas no Drive."
+        if self.protected:
+            self.sync_status = "Arquivo inválido preservado. Use o ZIP para guardar suas alterações."
+        if len(valid) == 2 and valid[0][1] != valid[1][1]:
+            self.sync_status = "Cópias diferentes. Aberta a mais recente. A anterior será arquivada ao salvar."
 
     def _apply_loaded_data(self, data: Dict[str, Any]):
+        validate(data)
+        self.recipes = copy.deepcopy(data.get("recipes", {}))
         loaded_ckpts = data.get("checkpoints") or []
         by_id = {c["id"]: dict(c) for c in BUILTIN_CHECKPOINTS}
         for c in loaded_ckpts:
-            if isinstance(c, dict) and c.get("id") and c.get("source"):
+            if isinstance(c, dict) and c.get("id") and c.get("source") and c["id"] not in by_id:
                 by_id[c["id"]] = {
                     "id": str(c["id"]),
                     "name": str(c.get("name") or c["id"]),
                     "source": str(c["source"]),
                     "family": str(c.get("family") or "SDXL 1.0"),
                     "notes": str(c.get("notes") or ""),
-                    "builtin": bool(c.get("builtin", False)),
+                    "builtin": False,
                 }
         self.checkpoints = list(by_id.values())
 
@@ -167,6 +181,7 @@ class StudioLibrary:
                         "trigger_words": trigs,
                         "base_hint": base_hint,
                         "family": fam or "Não identificada",
+                        "manual_family": bool(lr.get("manual_family")),
                     }
                 )
 
@@ -176,36 +191,58 @@ class StudioLibrary:
                 merged_presets[k] = v
         self.positive_presets = merged_presets
 
-    def _write_backup_zip(self):
-        os.makedirs(os.path.dirname(self.backup_zip_path), exist_ok=True)
-        if os.path.exists(self.storage_path):
-            with zipfile.ZipFile(self.backup_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                zf.write(self.storage_path, arcname="studio_library.json")
+    def payload(self):
+        version = 3.5 if any("lora_2" in recipe for recipe in self.recipes.values()) else 3.3
+        return dict(version=version, format=FORMAT, checkpoints=self.checkpoints,
+                    loras=self.loras, positive_presets=self.positive_presets, recipes=self.recipes)
 
     def save(self):
-        payload = {
-            "version": 3.1,
-            "checkpoints": self.checkpoints,
-            "loras": self.loras,
-            "positive_presets": self.positive_presets,
-        }
-        os.makedirs(os.path.dirname(self.storage_path), exist_ok=True)
-        with open(self.storage_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        self._write_backup_zip()
-
-        if os.path.exists("/content/drive/MyDrive"):
+        self._previous = self._committed
+        try:
+            raw = encode(self.payload())
+            if self.storage_path not in self.protected:
+                self._persist(self.storage_path, raw)
+        except Exception:
+            self._apply_loaded_data(self._committed)
+            raise
+        self._committed = copy.deepcopy(self.payload())
+        if self.drive_path and self.drive_path not in self.protected:
             try:
-                os.makedirs(DRIVE_OUTPUT_DIR, exist_ok=True)
-                with open(DRIVE_LIBRARY_FILE, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False, indent=2)
-            except Exception:
-                pass
+                self._persist(self.drive_path, raw)
+                self.sync_status = "Biblioteca salva no Drive e disponível para exportação."
+            except Exception as exc:
+                self.sync_status = f"Falha no Drive. Baixe o ZIP agora. {exc}"
+                ui_log(self.sync_status, "WARNING")
+        elif self.protected:
+            self.sync_status = "Arquivo inválido preservado. Exporte a biblioteca em ZIP."
+
+    def _persist(self, path, raw):
+        file = Path(path)
+        if file.exists():
+            previous = file.read_bytes()
+            if previous == raw:
+                return
+            if read_backup(file) != self._previous:
+                atomic_write(file.with_name(f"anterior_{time.time_ns()}.json"), previous)
+            atomic_write(file.with_suffix(".previous.json"), previous)
+        atomic_write(path, raw)
+
+    def save_recipe(self, name, values):
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("Digite um nome para a configuração.")
+        fields = RECIPE_FIELDS if len(values) == len(RECIPE_FIELDS) else [*RECIPE_FIELDS, *MIX_DEFAULTS]
+        recipe = dict(zip(fields, values, strict=True))
+        for field, value in recipe.items():
+            if value is None:
+                recipe[field] = -1 if field == "seed" else ""
+        self.recipes[name] = recipe
+        self.save()
 
     # ---------- Consultas para UI ----------
 
     def get_checkpoint_choices(self) -> List[Tuple[str, str]]:
-        return [(f"{c['name']} [{c['family']}]", c["id"]) for c in self.checkpoints]
+        return [(c["name"].split(" (")[0] if c.get("builtin") else c["name"], c["id"]) for c in self.checkpoints]
 
     def get_removable_checkpoint_choices(self) -> List[Tuple[str, str]]:
         return [(c["name"], c["id"]) for c in self.checkpoints if not c.get("builtin")]
@@ -214,7 +251,7 @@ class StudioLibrary:
         choices = [("Nenhum LoRA", "none")]
         for lr in self.loras:
             fam = lr.get("family") or "Não identificada"
-            choices.append((f"{lr['name']} [{fam}] (peso {lr['default_weight']:.2f})", lr["id"]))
+            choices.append((lr["name"], lr["id"]))
         return choices
 
     def get_removable_lora_choices(self) -> List[Tuple[str, str]]:
@@ -227,7 +264,7 @@ class StudioLibrary:
         for c in self.checkpoints:
             if c["id"] == ckpt_id:
                 return c
-        return self.checkpoints[0]
+        raise ValueError("Checkpoint indisponível. Selecione outro na Aba 1.")
 
     def get_lora(self, lora_id: str) -> Optional[Dict[str, Any]]:
         if not lora_id or lora_id == "none":
@@ -235,7 +272,7 @@ class StudioLibrary:
         for lr in self.loras:
             if lr["id"] == lora_id:
                 return lr
-        return None
+        raise ValueError("LoRA indisponível. Atualize a seleção da Aba 1.")
 
     def get_compatibility_markdown(self, ckpt_id: str, lora_id: str) -> str:
         ckpt = self.get_checkpoint(ckpt_id)
@@ -249,7 +286,7 @@ class StudioLibrary:
     def get_matching_checkpoints_for_family(self, family: str) -> str:
         if not family or family == "Não identificada":
             return "Indefinido (re-classifique)"
-        exact = [c["name"] for c in self.checkpoints if c["family"] == family]
+        exact = [c["name"].split(" (")[0] if c.get("builtin") else c["name"] for c in self.checkpoints if c["family"] == family]
         if exact:
             return ", ".join(exact[:3])
         if family in ("Illustrious", "NoobAI"):
@@ -258,24 +295,43 @@ class StudioLibrary:
                 return ", ".join(alt[:3]) + " (compatível)"
         return f"⚠️ Nenhum Checkpoint {family} cadastrado"
 
-    def get_summary_markdown(self) -> str:
-        lines = ["### Checkpoints Salvos"]
-        for c in self.checkpoints:
-            tag = "Nativo" if c.get("builtin") else "Custom"
-            lines.append(f"- **{c['name']}** (`{c['family']}` | {tag}) — `{c['source'][:70]}`")
+    def edit_lora(self, lid, name, source, base, family, triggers, weight):
+        item = self.get_lora(lid)
+        if not item or not name.strip() or not source.strip():
+            raise ValueError("Escolha um LoRA e informe o nome e a origem.")
+        if family not in LORA_FAMILY_CHOICES:
+            raise ValueError("Escolha uma família disponível.")
+        automatic = family == LORA_FAMILY_CHOICES[0]
+        if automatic:
+            family = infer_sdxl_family(base, triggers.split(","), name)
+            if family == "Não identificada" and source.strip() == item["source"] and not item.get("manual_family"):
+                family = item["family"]
+        item.update(name=name.strip(), source=source.strip(), base_hint=base.strip(),
+                    family=family, manual_family=not automatic,
+                    trigger_words=triggers.strip(), default_weight=float(weight))
+        self.save()
 
-        lines.append("\n### Matriz de Compatibilidade dos LoRAs Salvos")
-        if not self.loras:
-            lines.append("*Nenhum LoRA cadastrado ainda.*")
-        else:
-            lines.append("| LoRA | Família | Treinado em | Checkpoints Compatíveis na sua Biblioteca |")
-            lines.append("| :--- | :--- | :--- | :--- |")
-            for lr in self.loras:
-                fam = lr.get("family") or "Não identificada"
-                base_h = (lr.get("base_hint") or "—")[:32]
-                matches = self.get_matching_checkpoints_for_family(fam)
-                lines.append(f"| **{lr['name']}** | `{fam}` | `{base_h}` | {matches} |")
-        return "\n".join(lines)
+    def summary_html(self):
+        rows = []
+        for item in self.loras:
+            fam = item.get("family", "Não identificada")
+            cells = [item["name"], fam, item.get("base_hint") or "—",
+                     self.get_matching_checkpoints_for_family(fam),
+                     item.get("trigger_words") or "Sem triggers"]
+            rows.append("<tr>" + "".join(f"<td>{escape(v)}</td>" for v in cells) + "</tr>")
+        if not rows:
+            rows.append('<tr><td colspan="5">Cadastre um LoRA para ver os modelos compatíveis.</td></tr>')
+        checkpoints = "".join(
+            f'<li>{escape(c["name"])} · {escape(c["family"])} — {escape(c["source"].split("?")[0])}</li>'
+            for c in self.checkpoints)
+        return (
+            f'<section class="matrix-card"><h3>Matriz de compatibilidade <small>{len(self.loras)} LoRAs</small></h3>'
+            '<div class="matrix-scroll" tabindex="0"><table><thead><tr>'
+            '<th>LoRA</th><th>Família</th><th>Modelo de treino</th><th>Checkpoints compatíveis</th>'
+            '<th>Triggers</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
+            f'<details><summary>Checkpoints salvos ({len(self.checkpoints)})</summary><ul>{checkpoints}</ul></details>'
+            f'<small>{escape(self.sync_status)}</small></section>'
+        )
 
     # ---------- Cadastro, Validação, Re-classificação e Remoção ----------
 
@@ -398,6 +454,7 @@ class StudioLibrary:
                 "trigger_words": trig_final,
                 "base_hint": base_hint,
                 "family": final_family,
+                "manual_family": bool(family_override and not family_override.startswith("Auto")),
             }
         )
         self.save()
@@ -414,6 +471,8 @@ class StudioLibrary:
         updated = 0
         errors = 0
         for lr in self.loras:
+            if lr.get("manual_family"):
+                continue
             src = lr.get("source", "")
             try:
                 if src.startswith("http"):
@@ -470,32 +529,27 @@ class StudioLibrary:
         return f"Preset de Prompt Positivo '{name}' salvo."
 
     def export_backup_zip(self) -> str:
-        self.save()
+        write_zip(self.backup_zip_path, encode(self.payload()))
         return self.backup_zip_path
 
     def import_backup_file(self, uploaded_path: str) -> str:
         if not uploaded_path or not os.path.exists(uploaded_path):
             raise ValueError("Selecione um arquivo .zip ou .json de backup válido.")
 
-        if uploaded_path.lower().endswith(".zip"):
-            with zipfile.ZipFile(uploaded_path, "r") as zf:
-                json_names = [n for n in zf.namelist() if n.lower().endswith(".json")]
-                if not json_names:
-                    raise ValueError("O arquivo .zip não contém nenhum arquivo .json de biblioteca.")
-                data = json.loads(zf.read(json_names[0]).decode("utf-8"))
-        else:
-            with open(uploaded_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-
-        self._apply_loaded_data(data)
+        candidate = copy.copy(self)
+        candidate._apply_loaded_data(read_backup(uploaded_path))
+        combined = merge(self.payload(), candidate.payload())
+        encode(combined)
+        original = Path(self.drive_path or self.backup_zip_path).with_name(f"antes_importacao_{time.time_ns()}.zip")
+        try:
+            write_zip(original, encode(self.payload()))
+        except OSError:
+            original = Path(self.backup_zip_path).with_name(original.name)
+            write_zip(original, encode(self.payload()))
+        self._apply_loaded_data(combined)
         self.save()
-        msg = (
-            f"Backup importado com sucesso! "
-            f"{len(self.checkpoints)} checkpoints, {len(self.loras)} LoRAs e "
-            f"{len(self.positive_presets)} presets restaurados."
-        )
-        ui_log(msg)
-        return msg
+        return (f"Biblioteca mesclada. {len(self.checkpoints)} modelos, {len(self.loras)} LoRAs, "
+                f"{len(self.recipes)} configurações. Cópia anterior em {original}")
 
 
 LIBRARY = StudioLibrary()

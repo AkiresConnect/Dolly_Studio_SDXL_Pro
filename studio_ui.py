@@ -7,15 +7,20 @@ from studio_core import (
     QUALITY_PROFILE_CHOICES,
     RESOLUTION_CHOICES,
     SAMPLER_CHOICES,
-    STOP_EVENT,
+    stop_job,
     clear_disk_cache,
     clear_ui_logs,
     create_batch_zip,
     get_recent_logs,
+    estimate_prompt_tokens,
 )
 from studio_library import CHECKPOINT_FAMILIES, LIBRARY, LORA_FAMILY_CHOICES
 from studio_pipelines import (
     ENGINE,
+    preload_creation,
+    resolve_mix,
+    profile_summary,
+    token_summary,
     build_preview_prompt,
     run_edit_inpaint,
     run_ip_adapter_generation,
@@ -31,16 +36,47 @@ from studio_presets import (
 )
 
 
-def sync_profile_to_advanced(profile: str):
-    if profile == "turbo_4":
-        return "lightning_4", "euler_trailing", 4, 1.8, False
-    if profile == "fast_8":
-        return "lightning_8", "euler_trailing", 8, 2.0, False
-    if profile == "balanced":
-        return "none", "dpmpp_2m_karras", 28, 5.5, False
-    if profile == "quality":
-        return "none", "dpmpp_sde_karras", 38, 5.5, True
-    return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+from studio_storage import RECIPE_FIELDS, MIX_DEFAULTS
+
+GPU_QUEUE = {"concurrency_id": "studio_engine", "concurrency_limit": 1}
+
+
+def recipe_choices():
+    return gr.update(choices=sorted(LIBRARY.recipes), value=None)
+
+
+def store_creation(name, *values):
+    name = (name or "").strip()
+    try:
+        LIBRARY.get_checkpoint(values[0])
+        if not values[1] or values[1] == "none":
+            values = values[:len(RECIPE_FIELDS)]
+        resolve_mix(values[1], values[len(RECIPE_FIELDS):])
+        LIBRARY.save_recipe(name, values)
+        return (gr.update(choices=sorted(LIBRARY.recipes), value=name),
+                f"Salvo em {name}. {LIBRARY.sync_status}",
+                gr.update(value=LIBRARY.export_backup_zip()), LIBRARY.summary_html())
+    except Exception as exc:
+        return gr.update(), f"Falha ao salvar. {exc}", gr.update(), gr.update()
+
+
+def restore_creation(name):
+    try:
+        r = LIBRARY.recipes[name]
+        LIBRARY.get_checkpoint(r["ckpt_id"])
+        _, hint, compat = on_model_or_lora_change(r["ckpt_id"], r["lora_id"])
+        extras = [r.get(k, default) for k, default in MIX_DEFAULTS.items()]
+        resolve_mix(r["lora_id"], extras)
+        return (*[r[k] for k in RECIPE_FIELDS], *extras, name, hint, compat,
+                f"Carregado {name}. Seed -1 sorteia um novo lote.", gr.update(value=None))
+    except (KeyError, ValueError) as exc:
+        raise gr.Error(f"Confira a configuração e os modelos disponíveis. {exc}")
+
+
+def count_edited(ckpt_id, pos, neg):
+    ckpt = LIBRARY.get_checkpoint(ckpt_id)
+    pipe = ENGINE.pipe if ENGINE.model_id == ckpt["source"] else None
+    return token_summary(estimate_prompt_tokens(pipe, pos, neg))
 
 
 def on_model_or_lora_change(ckpt_id: str, lora_id: str):
@@ -68,8 +104,9 @@ def apply_scene_assistants(style_k: str, cam_k: str, light_k: str, env_k: str, c
     return new_env, tech_str
 
 
-def stop_batch():
-    STOP_EVENT.set()
+def stop_batch(request: gr.Request = None):
+    if not stop_job(getattr(request, "session_hash", None)):
+        return "Não há geração em andamento nesta sessão.", get_recent_logs()
     return "Parada solicitada! Interrompendo passo atual...", get_recent_logs()
 
 
@@ -114,7 +151,7 @@ def _library_refresh_outputs(select_ckpt=None, select_lora=None, select_pos_pres
         else gr.update(choices=pos_names)
     )
     backup_upd = gr.update(value=LIBRARY.export_backup_zip())
-    return ckpt_upd, rem_ckpt_upd, lora_upd, rem_lora_upd, pos_upd, backup_upd, LIBRARY.get_summary_markdown()
+    return ckpt_upd, rem_ckpt_upd, lora_upd, rem_lora_upd, pos_upd, backup_upd, LIBRARY.summary_html()
 
 
 def handle_add_checkpoint(name, source, family, validate_now, cur_lora_id):
@@ -132,7 +169,7 @@ def handle_add_checkpoint(name, source, family, validate_now, cur_lora_id):
     except Exception as exc:
         return (
             gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
-            LIBRARY.get_summary_markdown(), gr.update(), name, source, f"ERRO: {exc}",
+            LIBRARY.summary_html(), gr.update(), name, source, f"ERRO: {exc}",
         )
 
 
@@ -155,9 +192,44 @@ def handle_add_lora(name, source, weight, triggers, family_override, validate_no
     except Exception as exc:
         return (
             gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
-            LIBRARY.get_summary_markdown(), gr.update(), gr.update(), gr.update(),
+            LIBRARY.summary_html(), gr.update(), gr.update(), gr.update(),
             name, source, triggers, f"ERRO: {exc}",
         )
+
+
+def edit_fields(lid):
+    item = LIBRARY.get_lora(lid)
+    if not item:
+        return "", "", "", "Não identificada", "", .85
+    return (item["name"], item["source"], item.get("base_hint", ""),
+            item["family"] if item.get("manual_family") else LORA_FAMILY_CHOICES[0],
+            item["trigger_words"], item["default_weight"])
+
+
+def update_lora(lid, name, source, base, family, triggers, weight, ckpt, active):
+    try:
+        LIBRARY.edit_lora(lid, name, source, base, family, triggers, weight)
+    except (TypeError, ValueError, OSError) as exc:
+        raise gr.Error(str(exc))
+    _, hint, compat = on_model_or_lora_change(ckpt, active)
+    return (*_library_refresh_outputs(), weight if active == lid else gr.update(), hint, compat,
+            f"{name} atualizado. {LIBRARY.sync_status}")
+
+
+def extra_hint(lid, ckpt):
+    item = LIBRARY.get_lora(lid)
+    if not item:
+        return ""
+    family = LIBRARY.get_checkpoint(ckpt)["family"]
+    label = "Mesma família" if family == item["family"] else f"Treinado em {item['family']}"
+    return f"{label} · Triggers \x60{item['trigger_words'] or '—'}\x60"
+
+
+def refresh_mix(editor, *ids):
+    options = LIBRARY.get_lora_choices()
+    valid = {key for _, key in options}
+    return (gr.update(choices=options[1:], value=editor if editor in valid else None),
+            *(gr.update(choices=options, value=lid if lid in valid else "none") for lid in ids))
 
 
 def handle_reclassify_loras(cur_ckpt_id, cur_lora_id):
@@ -188,7 +260,7 @@ def handle_save_positive_preset(preset_name, preset_text):
     except Exception as exc:
         return (
             gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
-            LIBRARY.get_summary_markdown(), preset_name, f"ERRO: {exc}",
+            LIBRARY.summary_html(), preset_name, f"ERRO: {exc}",
         )
 
 
@@ -196,27 +268,26 @@ def handle_import_library(file_obj):
     if file_obj is None:
         return (
             gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
-            LIBRARY.get_summary_markdown(), gr.update(), "Selecione um arquivo .zip ou .json.",
+            LIBRARY.summary_html(), gr.update(), "Selecione um arquivo .zip ou .json.",
         )
     try:
         fpath = file_obj.name if hasattr(file_obj, "name") else str(file_obj)
         msg = LIBRARY.import_backup_file(fpath)
-        compat = LIBRARY.get_compatibility_markdown("juggernaut_v9", "none")
-        return (*_library_refresh_outputs(select_ckpt="juggernaut_v9", select_lora="none"), compat, msg)
+        return (*_library_refresh_outputs(), gr.update(), msg)
     except Exception as exc:
         return (
             gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
-            LIBRARY.get_summary_markdown(), gr.update(), f"ERRO: {exc}",
+            LIBRARY.summary_html(), gr.update(), f"ERRO: {exc}",
         )
 
 
 def apply_civitai_tokens(token_com: str, token_red: str):
     msgs = []
-    if token_com is not None:
+    if token_com and token_com.strip():
         msgs.append(ENGINE.set_civitai_token(token_com))
-    if token_red is not None:
+    if token_red and token_red.strip():
         msgs.append(ENGINE.set_civitai_red_token(token_red))
-    return ENGINE.get_status_text(), " | ".join(msgs), get_recent_logs()
+    return ENGINE.get_status_text(), " | ".join(msgs) or "Chaves mantidas.", get_recent_logs()
 
 
 def preload_ip_adapter(mode: str, ckpt_id: str, use_offload: bool, use_vae_fp16_fix: bool):
@@ -227,7 +298,7 @@ def preload_ip_adapter(mode: str, ckpt_id: str, use_offload: bool, use_vae_fp16_
 
 
 def build_ui() -> gr.Blocks:
-    default_pos_name = LIBRARY.get_positive_preset_names()[0]
+    default_pos_name = "Vazio (100% Manual)"
     default_pos_text = LIBRARY.positive_presets.get(default_pos_name, "")
     initial_compat = LIBRARY.get_compatibility_markdown("juggernaut_v9", "none")
     initial_backup_zip = LIBRARY.export_backup_zip()
@@ -237,173 +308,120 @@ def build_ui() -> gr.Blocks:
         else "Economizar VRAM (CPU Offload — opcional na L4 / 24GB)"
     )
 
-    with gr.Blocks(title="Dolly Studio SDXL Pro v3.2") as demo:
-        gr.Markdown(
-            f"## Dolly Studio SDXL Pro v3.2 — `{ENGINE.gpu_name}` ({ENGINE.vram_gb:.1f} GB) "
-            f"| Precisão: `{str(ENGINE.dtype).replace('torch.', '')}` | Prompts até 600 tokens"
-        )
+    with gr.Blocks(title="Dolly Studio · SDXL", fill_width=True) as demo:
+        gr.HTML(f'<div class="dolly-head"><b>Dolly <span>Studio</span></b>'
+                f'<small>SDXL &nbsp; / &nbsp; {ENGINE.gpu_name}{" · %.0f GB" % ENGINE.vram_gb if ENGINE.vram_gb else ""}</small></div>' )
 
         batch_state = gr.State([])
         selected_path_state = gr.State("")
 
         with gr.Tabs():
             # ==================== ABA 1: CRIAR ====================
-            with gr.Tab("1. Criar"):
-                with gr.Row():
-                    ckpt_dd = gr.Dropdown(
-                        choices=LIBRARY.get_checkpoint_choices(),
-                        value="juggernaut_v9",
-                        label="Modelo Base (Biblioteca)",
-                        scale=4,
-                    )
-                    lora_dd = gr.Dropdown(
-                        choices=LIBRARY.get_lora_choices(),
-                        value="none",
-                        label="LoRA Ativo (Biblioteca)",
-                        scale=4,
-                    )
-                    lora_weight_slider = gr.Slider(
-                        0.1, 1.5, value=0.85, step=0.05, label="Peso LoRA", scale=2, min_width=180
-                    )
-                with gr.Row():
-                    quality_profile = gr.Dropdown(
-                        choices=QUALITY_PROFILE_CHOICES,
-                        value="balanced",
-                        label="Qualidade / Velocidade",
-                        scale=3,
-                    )
-                    res_choice = gr.Dropdown(
-                        choices=RESOLUTION_CHOICES,
-                        value="sq_1024",
-                        label="Formato",
-                        scale=3,
-                    )
-                    num_images = gr.Slider(1, 16, value=1, step=1, label="Quantidade no Lote", scale=2, min_width=180)
-
-                compat_banner_md = gr.Markdown(initial_compat)
-
-                with gr.Row():
-                    # Coluna esquerda: Caixas estruturadas + Prompt Final Editavel
-                    with gr.Column(scale=5):
+            with gr.Tab("Criar"):
+                with gr.Row(elem_id="workspace", equal_height=False):
+                    with gr.Column(scale=5, min_width=340, elem_id="controls"):
                         with gr.Row():
-                            character_prompt = gr.Textbox(
-                                label="1. Personagem / Sujeito",
-                                lines=3,
-                                placeholder="Ex.: jovem mulher de cabelo vermelho, jaqueta jeans, expressão natural...",
-                                scale=4,
-                            )
-                            with gr.Column(scale=1, min_width=145):
-                                gen_btn = gr.Button("Gerar Imagens", variant="primary", size="lg")
-                                stop_btn = gr.Button("Parar Agora", variant="stop")
-
-                        with gr.Row():
-                            scene_action_prompt = gr.Textbox(
-                                label="2. Ação / Cena (o que está acontecendo)",
-                                lines=2,
-                                placeholder="Ex.: com os braços cruzados, encostada em um carro prata, olhando para a câmera...",
-                            )
-                            environment_prompt = gr.Textbox(
-                                label="3. Cenário / Ambiente",
-                                lines=2,
-                                placeholder="Ex.: rua urbana à noite com asfalto molhado, luzes de lojas ao fundo...",
-                            )
-
-                        with gr.Row():
-                            pos_preset_dd = gr.Dropdown(
-                                choices=LIBRARY.get_positive_preset_names(),
-                                value=default_pos_name,
-                                label="Preset de Prompts Positivos (Técnicos)",
-                                scale=2,
-                            )
-                            translate_pt = gr.Checkbox(
-                                value=True, label="Traduzir PT → EN", scale=1
-                            )
-                            auto_triggers = gr.Checkbox(
-                                value=True, label="Usar Triggers do LoRA", scale=1
-                            )
-
-                        positive_tech_prompt = gr.Textbox(
-                            label="4. Prompts Positivos / Técnicos (Lente, Iluminação, Ângulo, Estilo)",
-                            lines=2,
-                            value=default_pos_text,
-                            placeholder="Ex.: candid 35mm photography, 50mm lens f/2.0, golden hour lighting...",
-                        )
-                        lora_hint_md = gr.Markdown("*Nenhum LoRA ativo.*")
-
-                        with gr.Accordion("Prompt Final (Prévia e Edição Direta — remova ou altere o que quiser)", open=False):
+                            ckpt_dd = gr.Dropdown(choices=LIBRARY.get_checkpoint_choices(), value="juggernaut_v9",
+                                                  label="Modelo", min_width=155, scale=5)
+                            lora_dd = gr.Dropdown(choices=LIBRARY.get_lora_choices(), value="none",
+                                                  label="LoRA", elem_id="primary-lora", min_width=130, scale=4)
+                            preload_btn = gr.Button("Pré-carregar", size="sm", scale=0, min_width=104, elem_id="preload")
+                        with gr.Group(visible=False, elem_id="lora-panel") as lora_panel:
+                            lora_weight_slider = gr.Slider(.1, 1.5, value=.85, step=.05, label="Peso do LoRA 1")
                             with gr.Row():
-                                preview_prompt_btn = gr.Button("Montar / Traduzir Prévia Agora")
-                                use_edited_final = gr.Checkbox(
-                                    value=False,
-                                    label="Usar Prompt Final Editado abaixo (ignora montagem automática)",
-                                )
-                            token_info_md = gr.Markdown("*Clique em 'Montar Prévia' ou gere para ver a contagem de tokens.*")
-                            edited_pos_prompt = gr.Textbox(
-                                label="Prompt Positivo Final (editável)",
-                                lines=3,
-                                interactive=True,
-                            )
-                            edited_neg_prompt = gr.Textbox(
-                                label="Prompt Negativo Final (editável)",
-                                lines=2,
-                                interactive=True,
-                            )
-
-                        with gr.Accordion("Assistente Rápido de Estilo, Lente, Iluminação e Cenário (Opcional)", open=False):
-                            with gr.Row():
-                                style_assist = gr.Dropdown(
-                                    choices=list(STYLE_PRESETS.keys()),
-                                    value="Livre (sem estilo extra)",
-                                    label="Estilo",
-                                )
-                                camera_assist = gr.Dropdown(
-                                    choices=list(CAMERA_PRESETS.keys()),
-                                    value="Livre",
-                                    label="Lente / Ângulo",
-                                )
-                            with gr.Row():
-                                lighting_assist = gr.Dropdown(
-                                    choices=list(LIGHTING_PRESETS.keys()),
-                                    value="Livre",
-                                    label="Iluminação",
-                                )
-                                env_assist = gr.Dropdown(
-                                    choices=list(ENVIRONMENT_PRESETS.keys()),
-                                    value="Livre",
-                                    label="Cenário Pronto",
-                                )
-                            with gr.Row():
-                                apply_assist_btn = gr.Button("Preencher Caixas 3 e 4 com Seleções")
-                                clear_tech_btn = gr.Button("Limpar Caixa 4")
-
-                    # Coluna direita: Galeria + Status + Logs em Tempo Real
-                    with gr.Column(scale=5):
-                        gallery = gr.Gallery(
-                            label="Galeria em Tempo Real (clique numa imagem para selecionar)",
-                            columns=2,
-                            height=460,
-                        )
+                                auto_triggers = gr.Checkbox(value=True, label="Triggers do LoRA 1")
+                                compare_lora = gr.Checkbox(value=False, label="Comparar LoRA 1 · 0,4 / 0,7 / 1,0")
+                            lora_hint_md = gr.Markdown("")
+                            compat_banner_md = gr.Markdown(initial_compat)
+                            mix_fields, mix_ids, mix_hints = [], [], []
+                            with gr.Accordion("Combinar mais LoRAs", open=False):
+                                for number in (2, 3, 4):
+                                    with gr.Row():
+                                        selector = gr.Dropdown(choices=LIBRARY.get_lora_choices(), value="none",
+                                                               label=f"LoRA {number}", elem_id=f"extra-{number}", min_width=125, scale=3)
+                                        weight = gr.Slider(.1, 1.5, value=.85, step=.05, label="Peso", min_width=110, scale=2)
+                                        trigger = gr.Checkbox(value=True, label="Triggers", min_width=84)
+                                    hint = gr.Markdown("")
+                                    mix_fields.extend([selector, weight, trigger])
+                                    mix_ids.append(selector)
+                                    mix_hints.append(hint)
+                        character_prompt = gr.Textbox(label="Prompt", lines=5, max_lines=12,
+                            placeholder="Descreva a imagem que você quer criar…", elem_id="mainprompt")
                         with gr.Row():
-                            selected_seed_box = gr.Number(
-                                value=-1, precision=0, label="Seed selecionada", interactive=False
-                            )
-                            use_seed_btn = gr.Button("Fixar Seed")
-                            send_edit_btn = gr.Button("Enviar p/ Editar")
-                            zip_btn = gr.Button("Baixar Lote .ZIP")
-                        zip_file = gr.File(label="Download do Lote (.ZIP)", visible=True)
-                        status_box = gr.Textbox(label="Status da Geração", lines=2, interactive=False)
-                        live_log_box = gr.Textbox(
-                            label="Log em Tempo Real (Downloads, LoRA/PEFT, Tradução, Tokens e Avisos)",
-                            value=get_recent_logs(),
-                            lines=6,
-                            interactive=False,
-                        )
-                        with gr.Row():
-                            refresh_log_btn = gr.Button("Atualizar Log", size="sm")
-                            clear_log_btn = gr.Button("Limpar Log", size="sm")
+                            quality_profile = gr.Dropdown(QUALITY_PROFILE_CHOICES, value="balanced", label="Qualidade", min_width=120)
+                            res_choice = gr.Dropdown(RESOLUTION_CHOICES, value="sq_1024", label="Formato", min_width=138)
+                            num_images = gr.Number(value=1, minimum=1, maximum=16, precision=0, label="Imagens", min_width=82, scale=0)
+                        with gr.Row(elem_id="create-actions"):
+                            gen_btn = gr.Button("Gerar imagem", variant="primary", scale=4, min_width=160)
+                            stop_btn = gr.Button("Parar", scale=1, min_width=70)
+                        with gr.Accordion("Cena, estilo e tradução", open=False):
+                            scene_action_prompt = gr.Textbox(label="Ação", lines=2)
+                            environment_prompt = gr.Textbox(label="Ambiente", lines=2)
+                            with gr.Row():
+                                translate_pt = gr.Dropdown([("Automática", "auto"), ("Português", "pt"), ("Desligada", "off")],
+                                                           value="auto", label="Tradução", min_width=130)
+                                pos_preset_dd = gr.Dropdown(choices=LIBRARY.get_positive_preset_names(),
+                                                            value=default_pos_name, label="Preset", min_width=130)
+                            positive_tech_prompt = gr.Textbox(label="Detalhes técnicos", lines=2, value=default_pos_text)
+                            with gr.Row():
+                                style_assist = gr.Dropdown(list(STYLE_PRESETS), value="Livre (sem estilo extra)", label="Estilo", min_width=125)
+                                camera_assist = gr.Dropdown(list(CAMERA_PRESETS), value="Livre", label="Lente", min_width=125)
+                            with gr.Row():
+                                lighting_assist = gr.Dropdown(list(LIGHTING_PRESETS), value="Livre", label="Luz", min_width=125)
+                                env_assist = gr.Dropdown(list(ENVIRONMENT_PRESETS), value="Livre", label="Cenário", min_width=125)
+                            with gr.Row():
+                                apply_assist_btn = gr.Button("Aplicar ao texto")
+                                clear_tech_btn = gr.Button("Limpar detalhes")
+                        with gr.Accordion("Parâmetros e seed", open=False) as advanced:
+                            effective = gr.Markdown(profile_summary("balanced", "none", "dpmpp_2m_karras", 28, 5.5, False))
+                            with gr.Row():
+                                seed_in = gr.Number(value=-1, precision=0, label="Seed (-1 sorteia)")
+                                random_seed = gr.Button("Sortear no próximo lote")
+                            with gr.Group(visible=False) as manual_panel:
+                                create_accel = gr.Dropdown(ACCEL_CHOICES, value="none", label="Acelerador")
+                                create_sampler = gr.Dropdown(SAMPLER_CHOICES, value="dpmpp_2m_karras", label="Sampler")
+                                create_steps = gr.Slider(4, 50, value=28, step=1, label="Passos")
+                                create_cfg = gr.Slider(0, 12, value=5.5, step=.1, label="CFG")
+                                manual_face_fix = gr.Checkbox(value=False, label="Refinar rostos")
+                            face_strength = gr.Slider(.2, .6, value=.38, step=.02, label="Força do refino facial")
+                            with gr.Group(visible=False) as size_panel:
+                                custom_w = gr.Slider(512, 1536, value=1024, step=64, label="Largura")
+                                custom_h = gr.Slider(512, 1536, value=1024, step=64, label="Altura")
+                        with gr.Accordion("Prompt final e negativo", open=False):
+                            preview_prompt_btn = gr.Button("Montar prévia")
+                            token_info_md = gr.Markdown()
+                            use_edited_final = gr.Checkbox(value=False, label="Usar os textos abaixo em vez do prompt principal")
+                            edited_pos_prompt = gr.Textbox(label="Positivo", lines=4, interactive=True)
+                            edited_neg_prompt = gr.Textbox(label="Negativo", lines=3, interactive=True)
+                        with gr.Accordion("Testes salvos", open=False):
+                            with gr.Row():
+                                recipe_name = gr.Textbox(label="Nome", min_width=120)
+                                save_recipe_btn = gr.Button("Salvar", min_width=90)
+                            with gr.Row():
+                                recipe_dd = gr.Dropdown(choices=sorted(LIBRARY.recipes), value=None, label="Configuração", min_width=120)
+                                load_recipe_btn = gr.Button("Carregar", min_width=90)
+                            recipe_status = gr.Markdown(LIBRARY.sync_status)
+                    with gr.Column(scale=7, min_width=320, elem_id="viewer"):
+                        gallery = gr.Gallery(show_label=False, columns=2, height=430, elem_id="results",
+                                             interactive=False)
+                        status_box = gr.Textbox(show_label=False, lines=1, max_lines=4, interactive=False,
+                                                elem_id="job-status", value="Pronto para criar")
+                        with gr.Accordion("Detalhes da execução", open=False):
+                            live_log_box = gr.Textbox(show_label=False, value=get_recent_logs(), lines=7,
+                                                      max_lines=14, interactive=False, autoscroll=True)
+                            with gr.Row():
+                                refresh_log_btn = gr.Button("Atualizar", size="sm")
+                                clear_log_btn = gr.Button("Limpar", size="sm")
+                        with gr.Accordion("Ações da galeria", open=False):
+                            selected_seed_box = gr.Number(value=-1, precision=0, label="Seed selecionada", interactive=False)
+                            with gr.Row():
+                                use_seed_btn = gr.Button("Fixar seed")
+                                send_edit_btn = gr.Button("Editar")
+                                zip_btn = gr.Button("Preparar ZIP")
+                            zip_file = gr.File(label="Baixar lote")
 
             # ==================== ABA 2: EDITAR & INPAINT ====================
-            with gr.Tab("2. Editar & Inpaint"):
+            with gr.Tab("Editar"):
                 gr.Markdown(
                     "Usa automaticamente o **Modelo Base** e o **LoRA** selecionados na Aba 1. "
                     "Pinte com o pincel onde quer editar ou adicionar um item no modo Inpaint."
@@ -440,7 +458,7 @@ def build_ui() -> gr.Blocks:
                         edit_status = gr.Textbox(label="Log de Edição", lines=4, interactive=False)
 
             # ==================== ABA 3: REFERÊNCIA VISUAL & TROCA DE ROSTO ====================
-            with gr.Tab("3. Referência & Rosto"):
+            with gr.Tab("Referência"):
                 gr.Markdown(
                     "Usa o **Modelo Base** da Aba 1 + **IP-Adapter ViT-H** (baixado sob demanda). "
                     "Deixe a Foto de Destino vazia para criar cena nova, ou suba uma foto e pinte o rosto/área para substituir."
@@ -483,7 +501,7 @@ def build_ui() -> gr.Blocks:
                         ref_status = gr.Textbox(label="Log IP-Adapter", lines=5, interactive=False)
 
             # ==================== ABA 4: COMPOSITOR MULTI-SUJEITO ====================
-            with gr.Tab("4. Multi-Sujeito"):
+            with gr.Tab("Composição"):
                 gr.Markdown(
                     "Separa dois elementos paralelos (ex.: **Pessoa detalhada + Carro detalhado**) em zonas isoladas "
                     "para evitar vazamento de características entre os sujeitos."
@@ -532,14 +550,26 @@ def build_ui() -> gr.Blocks:
                         multi_status = gr.Textbox(label="Log Multi-Sujeito", lines=4, interactive=False)
 
             # ==================== ABA 5: BIBLIOTECA (MODELOS, LORAS & COMPATIBILIDADE) ====================
-            with gr.Tab("5. Biblioteca (Modelos & LoRAs)"):
-                gr.Markdown(
-                    "Cadastre seus links do **Civitai (.com ou .red)**, **Hugging Face** ou arquivos locais uma única vez. "
-                    "A matriz à direita mostra a família de cada LoRA e com quais Checkpoints ele combina melhor."
-                )
-                with gr.Row():
+            with gr.Tab("Biblioteca"):
+                lib_summary = gr.HTML(LIBRARY.summary_html(), elem_id="compatibility")
+                lib_status = gr.Textbox(label="Biblioteca", show_label=False, lines=1, max_lines=3,
+                                        interactive=False, placeholder="Escolha um cadastro para editar ou adicione um modelo.")
+                with gr.Row(equal_height=False):
                     with gr.Column(scale=1):
-                        gr.Markdown("### + Salvar Checkpoint Base (6 GB)")
+                        gr.Markdown("### Editar LoRA")
+                        edit_lid = gr.Dropdown(choices=LIBRARY.get_removable_lora_choices(), value=None,
+                                               label="LoRA salvo", elem_id="edit-lora")
+                        edit_name = gr.Textbox(label="Nome")
+                        edit_source = gr.Textbox(label="Link ou caminho do arquivo")
+                        with gr.Row():
+                            edit_base = gr.Textbox(label="Modelo de treino")
+                            edit_family = gr.Dropdown(LORA_FAMILY_CHOICES, value="Não identificada", label="Família")
+                        edit_triggers = gr.Textbox(label="Triggers separados por vírgulas", lines=2, elem_id="edit-tags")
+                        edit_weight = gr.Slider(.1, 1.5, value=.85, step=.05, label="Peso padrão")
+                        save_lora_changes = gr.Button("Salvar alterações", variant="primary")
+                        reclassify_btn = gr.Button("Reclassificar famílias automáticas")
+                    with gr.Column(scale=1):
+                        gr.Markdown("### Cadastrar checkpoint")
                         new_ckpt_name = gr.Textbox(label="Apelido", placeholder="Ex.: Pony Diffusion V6 XL / WAI Illustrious")
                         new_ckpt_src = gr.Textbox(
                             label="URL Civitai (.com/.red), HF ou caminho .safetensors",
@@ -555,7 +585,7 @@ def build_ui() -> gr.Blocks:
                         add_ckpt_btn = gr.Button("Salvar Checkpoint na Biblioteca", variant="primary")
 
                         gr.Markdown("---")
-                        gr.Markdown("### + Salvar LoRA (20 MB – 600 MB)")
+                        gr.Markdown("### Cadastrar LoRA")
                         new_lora_name = gr.Textbox(label="Apelido do LoRA", placeholder="Ex.: Teen Titans / Estilo Pixar")
                         new_lora_src = gr.Textbox(
                             label="URL Civitai (.com/.red), HF ou caminho .safetensors",
@@ -577,12 +607,9 @@ def build_ui() -> gr.Blocks:
                         )
                         add_lora_btn = gr.Button("Salvar LoRA na Biblioteca", variant="primary")
 
-                    with gr.Column(scale=1):
-                        lib_summary = gr.Markdown(LIBRARY.get_summary_markdown())
-                        reclassify_btn = gr.Button("Detectar / Re-classificar Família dos LoRAs Salvos")
-                        lib_status = gr.Textbox(label="Retorno da Biblioteca", lines=3, interactive=False)
-
-                        gr.Markdown("### Remover da Biblioteca")
+                with gr.Row(equal_height=False):
+                    with gr.Column():
+                        gr.Markdown("### Remover da biblioteca")
                         with gr.Row():
                             rem_ckpt_dd = gr.Dropdown(
                                 choices=LIBRARY.get_removable_checkpoint_choices(),
@@ -601,7 +628,8 @@ def build_ui() -> gr.Blocks:
                             new_pos_name = gr.Textbox(label="Nome do Preset", placeholder="Ex.: Minha Config Foto Rua")
                             save_pos_btn = gr.Button("Salvar Caixa 4 Atual como Preset")
 
-                        gr.Markdown("### Backup Portátil (Download Direto em 1 Clique)")
+                    with gr.Column():
+                        gr.Markdown("### Backup portátil")
                         with gr.Row():
                             export_lib_btn = gr.DownloadButton(
                                 label="Baixar Backup da Biblioteca (.ZIP)",
@@ -613,18 +641,22 @@ def build_ui() -> gr.Blocks:
                                 file_types=[".zip", ".json"],
                             )
 
+                        gr.Markdown("O ZIP contém os cadastros, presets e configurações salvas. Pesos em GB ficam separados. Mesclar conserva os itens atuais.")
+                        merge_btn = gr.Button("Mesclar backup com a biblioteca")
+                        refresh_library_btn = gr.Button("Atualizar cadastros e ZIP desta sessão")
+
             # ==================== ABA 6: AJUSTES AVANÇADOS & SISTEMA ====================
-            with gr.Tab("6. Ajustes Avançados & Sistema"):
+            with gr.Tab("Sistema"):
                 gr.Markdown(
                     "Controles técnicos de inferência, chaves de API (.com e .red) e manutenção. "
-                    "Para usar Steps/CFG/Sampler manuais na Aba 1, selecione **Manual (usar Aba 6)** em Qualidade."
+                    "A Aba 1 tem parâmetros manuais próprios. Negativo, anatomia, formato de arquivo e memória são comuns."
                 )
                 with gr.Row():
                     with gr.Column(scale=1):
                         gr.Markdown("### Parâmetros de Renderização")
                         with gr.Row():
                             manual_accel = gr.Dropdown(
-                                choices=ACCEL_CHOICES, value="none", label="Acelerador (modo Manual / Abas 2-4)"
+                                choices=ACCEL_CHOICES, value="none", label="Acelerador (Abas 2–4)"
                             )
                             manual_sampler = gr.Dropdown(
                                 choices=SAMPLER_CHOICES, value="dpmpp_2m_karras", label="Sampler"
@@ -632,7 +664,7 @@ def build_ui() -> gr.Blocks:
                         with gr.Row():
                             manual_steps = gr.Slider(4, 50, value=28, step=1, label="Passos (Steps)")
                             manual_cfg = gr.Slider(1.0, 12.0, value=5.5, step=0.1, label="CFG Scale")
-                            seed_in = gr.Number(value=-1, precision=0, label="Seed (-1 = aleatória)")
+                            other_seed = gr.Number(value=-1, precision=0, label="Seed das Abas 2–4 (-1 = aleatória)")
                         negative_base = gr.Textbox(
                             label="Prompt Negativo Base",
                             lines=2,
@@ -643,12 +675,6 @@ def build_ui() -> gr.Blocks:
                             use_family_tags = gr.Checkbox(
                                 value=True, label="Auto-tags da Família (Pony / Illustrious / NoobAI)"
                             )
-                        with gr.Row():
-                            custom_w = gr.Slider(512, 1536, value=1024, step=64, label="Largura (Formato Personalizado)")
-                            custom_h = gr.Slider(512, 1536, value=1024, step=64, label="Altura (Formato Personalizado)")
-                        with gr.Row():
-                            manual_face_fix = gr.Checkbox(value=False, label="Auto-Fix de Rosto (modo Manual)")
-                            face_strength = gr.Slider(0.20, 0.60, value=0.38, step=0.02, label="Força do Face Fix")
                         with gr.Row():
                             img_format = gr.Radio(["PNG", "JPEG", "WEBP"], value="PNG", label="Formato de Saída")
                             img_quality = gr.Slider(70, 100, value=95, step=1, label="Qualidade JPG/WEBP")
@@ -697,22 +723,36 @@ def build_ui() -> gr.Blocks:
                         sys_msg = gr.Textbox(label="Retorno do Sistema", interactive=False)
 
         # ==================== EVENTOS ====================
-        quality_profile.change(
-            fn=sync_profile_to_advanced,
-            inputs=[quality_profile],
-            outputs=[manual_accel, manual_sampler, manual_steps, manual_cfg, manual_face_fix],
-        )
+        quality_profile.change(lambda v: gr.update(visible=v == "manual"), quality_profile, manual_panel, queue=False)
+        res_choice.change(lambda v: gr.update(visible=v == "custom"), res_choice, size_panel, queue=False)
+        quality_profile.input(lambda v: gr.update(open=True) if v == "manual" else gr.update(), quality_profile, advanced, queue=False)
+        res_choice.input(lambda v: gr.update(open=True) if v == "custom" else gr.update(), res_choice, advanced, queue=False)
+        lora_dd.change(lambda lid: (gr.update(visible=bool(lid and lid != "none")), False),
+                       lora_dd, [lora_panel, compare_lora], queue=False)
+        summary_inputs = [quality_profile, create_accel, create_sampler, create_steps, create_cfg, manual_face_fix]
+        for component in summary_inputs:
+            component.change(fn=profile_summary, inputs=summary_inputs, outputs=effective, queue=False)
+        use_edited_final.change(
+            lambda active: gr.update(label="Prompt principal · ignorado enquanto o texto final estiver ativo" if active else "Prompt"),
+            use_edited_final, character_prompt, queue=False)
+        compare_lora.change(
+            lambda active: (gr.update(interactive=not active), gr.update(value="Comparar 3 pesos" if active else "Gerar imagem")),
+            compare_lora, [num_images, gen_btn], queue=False)
+        random_seed.click(fn=lambda: -1, outputs=seed_in, queue=False)
+        for field in (edited_pos_prompt, edited_neg_prompt):
+            field.input(fn=count_edited, inputs=[ckpt_dd, edited_pos_prompt, edited_neg_prompt],
+                        outputs=token_info_md, trigger_mode="always_last")
         ckpt_dd.change(
             fn=on_ckpt_change_only,
             inputs=[ckpt_dd, lora_dd],
             outputs=[compat_banner_md],
         )
-        lora_dd.change(
+        lora_dd.input(
             fn=on_model_or_lora_change,
             inputs=[ckpt_dd, lora_dd],
             outputs=[lora_weight_slider, lora_hint_md, compat_banner_md],
         )
-        pos_preset_dd.change(
+        pos_preset_dd.input(
             fn=on_positive_preset_select,
             inputs=[pos_preset_dd],
             outputs=[positive_tech_prompt],
@@ -729,28 +769,43 @@ def build_ui() -> gr.Blocks:
             inputs=[
                 ckpt_dd, lora_dd, character_prompt, scene_action_prompt,
                 environment_prompt, positive_tech_prompt, translate_pt, auto_triggers,
-                style_assist, negative_base, anatomy_boost, use_family_tags,
+                style_assist, negative_base, anatomy_boost, use_family_tags, *mix_fields,
             ],
             outputs=[edited_pos_prompt, edited_neg_prompt, token_info_md, live_log_box],
         )
 
+        creation_fields = [
+            ckpt_dd, lora_dd, lora_weight_slider, quality_profile, res_choice, num_images,
+            character_prompt, scene_action_prompt, environment_prompt, positive_tech_prompt,
+            translate_pt, auto_triggers, style_assist, use_edited_final, edited_pos_prompt, edited_neg_prompt,
+            create_accel, create_sampler, create_steps, create_cfg, seed_in, negative_base,
+            anatomy_boost, use_family_tags, custom_w, custom_h, manual_face_fix, face_strength,
+            img_format, img_quality,
+        ]
+        save_recipe_btn.click(
+            fn=store_creation, inputs=[recipe_name, *creation_fields, *mix_fields],
+            outputs=[recipe_dd, recipe_status, export_lib_btn, lib_summary], **GPU_QUEUE,
+        )
+        load_recipe_btn.click(
+            fn=restore_creation, inputs=recipe_dd,
+            outputs=[*creation_fields, *mix_fields, recipe_name, lora_hint_md, compat_banner_md, recipe_status, pos_preset_dd],
+            **GPU_QUEUE,
+        )
+        preload_btn.click(fn=preload_creation, inputs=[ckpt_dd, lora_dd, lora_weight_slider,
+                          *summary_inputs, use_offload, use_vae_fp16_fix, *mix_fields], outputs=[status_box, live_log_box],
+                          show_progress="hidden", **GPU_QUEUE)
+        gen_btn.click(fn=lambda: ("", -1, None), outputs=[selected_path_state, selected_seed_box, zip_file],
+                      queue=False)
         gen_btn.click(
-            fn=run_txt2img,
-            inputs=[
-                ckpt_dd, lora_dd, lora_weight_slider, quality_profile, res_choice, num_images,
-                character_prompt, scene_action_prompt, environment_prompt, positive_tech_prompt,
-                translate_pt, auto_triggers, style_assist,
-                use_edited_final, edited_pos_prompt, edited_neg_prompt,
-                manual_accel, manual_sampler, manual_steps, manual_cfg, seed_in,
-                negative_base, anatomy_boost, use_family_tags, custom_w, custom_h,
-                manual_face_fix, face_strength, img_format, img_quality, use_offload, use_vae_fp16_fix,
-            ],
+            fn=run_txt2img, **GPU_QUEUE,
+            inputs=[*creation_fields, use_offload, use_vae_fp16_fix, compare_lora, *mix_fields],
+            show_progress_on=[gallery],
             outputs=[
                 gallery, status_box, batch_state,
                 edited_pos_prompt, edited_neg_prompt, token_info_md, live_log_box,
             ],
         )
-        stop_btn.click(fn=stop_batch, outputs=[status_box, live_log_box])
+        stop_btn.click(fn=stop_batch, queue=False, outputs=[status_box, live_log_box])
         refresh_log_btn.click(fn=get_recent_logs, outputs=[live_log_box])
         clear_log_btn.click(fn=clear_ui_logs, outputs=[live_log_box])
 
@@ -768,33 +823,36 @@ def build_ui() -> gr.Blocks:
         zip_btn.click(fn=export_zip, inputs=[batch_state], outputs=[zip_file, status_box])
 
         edit_btn.click(
+            **GPU_QUEUE,
             fn=run_edit_inpaint,
             inputs=[
                 edit_editor, edit_mode, ckpt_dd, lora_dd, lora_weight_slider,
                 edit_prompt, edit_translate, edit_strength, edit_blur, edit_face_fix,
-                manual_accel, manual_sampler, manual_steps, manual_cfg, seed_in,
+                manual_accel, manual_sampler, manual_steps, manual_cfg, other_seed,
                 negative_base, anatomy_boost, img_format, img_quality, use_offload, use_vae_fp16_fix,
             ],
             outputs=[edit_gallery, edit_status],
         )
 
         ref_btn.click(
+            **GPU_QUEUE,
             fn=run_ip_adapter_generation,
             inputs=[
                 ref_mode, ref_image, auto_crop, ip_scale, target_editor, target_strength,
                 ckpt_dd, lora_dd, lora_weight_slider, ref_prompt, ref_translate, ref_res,
-                manual_accel, manual_sampler, manual_steps, manual_cfg, seed_in,
+                manual_accel, manual_sampler, manual_steps, manual_cfg, other_seed,
                 negative_base, anatomy_boost, img_format, img_quality, use_offload, use_vae_fp16_fix,
             ],
             outputs=[ref_gallery, ref_status],
         )
 
         multi_btn.click(
+            **GPU_QUEUE,
             fn=run_multi_subject_composer,
             inputs=[
                 multi_scene, multi_layout, multi_sub_a, multi_sub_b, multi_strength,
                 multi_res, multi_face_fix, multi_translate, ckpt_dd, lora_dd, lora_weight_slider,
-                manual_accel, manual_sampler, manual_steps, manual_cfg, seed_in,
+                manual_accel, manual_sampler, manual_steps, manual_cfg, other_seed,
                 negative_base, anatomy_boost, img_format, img_quality, use_offload, use_vae_fp16_fix,
             ],
             outputs=[multi_gallery, multi_status],
@@ -804,12 +862,29 @@ def build_ui() -> gr.Blocks:
         lib_common_out = [
             ckpt_dd, rem_ckpt_dd, lora_dd, rem_lora_dd, pos_preset_dd, export_lib_btn, lib_summary
         ]
+        edit_values = [edit_name, edit_source, edit_base, edit_family, edit_triggers, edit_weight]
+        edit_lid.change(fn=edit_fields, inputs=edit_lid, outputs=edit_values, trigger_mode="always_last")
+        refresh_slots = dict(fn=refresh_mix, inputs=[edit_lid, *mix_ids], outputs=[edit_lid, *mix_ids])
+        for index, (selector, hint) in enumerate(zip(mix_ids, mix_hints)):
+            selector.input(lambda lid: (LIBRARY.get_lora(lid) or {}).get("default_weight", .85),
+                           selector, mix_fields[index * 3 + 1], queue=False)
+            gr.on(triggers=[selector.change, ckpt_dd.change], fn=extra_hint, inputs=[selector, ckpt_dd], outputs=hint)
+        lora_dd.change(lambda lid: [gr.update() if lid and lid != "none" else "none" for _ in mix_ids],
+                      lora_dd, mix_ids, queue=False)
+        edited = save_lora_changes.click(
+            fn=update_lora, inputs=[edit_lid, *edit_values, ckpt_dd, lora_dd],
+            outputs=lib_common_out + [lora_weight_slider, lora_hint_md, compat_banner_md, lib_status], **GPU_QUEUE,
+        ).then(**refresh_slots)
+        for selector, hint in zip(mix_ids, mix_hints):
+            edited.then(fn=extra_hint, inputs=[selector, ckpt_dd], outputs=hint)
         add_ckpt_btn.click(
+            **GPU_QUEUE,
             fn=handle_add_checkpoint,
             inputs=[new_ckpt_name, new_ckpt_src, new_ckpt_family, new_ckpt_validate, lora_dd],
             outputs=lib_common_out + [compat_banner_md, new_ckpt_name, new_ckpt_src, lib_status],
         )
         add_lora_btn.click(
+            **GPU_QUEUE,
             fn=handle_add_lora,
             inputs=[
                 new_lora_name, new_lora_src, new_lora_w, new_lora_triggers,
@@ -819,40 +894,50 @@ def build_ui() -> gr.Blocks:
                 lora_weight_slider, lora_hint_md, compat_banner_md,
                 new_lora_name, new_lora_src, new_lora_triggers, lib_status,
             ],
-        )
+        ).then(**refresh_slots)
         reclassify_btn.click(
+            **GPU_QUEUE,
             fn=handle_reclassify_loras,
             inputs=[ckpt_dd, lora_dd],
             outputs=lib_common_out + [compat_banner_md, lib_status],
-        )
+        ).then(**refresh_slots)
         rem_ckpt_btn.click(
+            **GPU_QUEUE,
             fn=handle_remove_checkpoint,
             inputs=[rem_ckpt_dd, lora_dd],
             outputs=lib_common_out + [compat_banner_md, lib_status],
         )
         rem_lora_btn.click(
+            **GPU_QUEUE,
             fn=handle_remove_lora,
             inputs=[rem_lora_dd, ckpt_dd],
             outputs=lib_common_out + [lora_weight_slider, lora_hint_md, compat_banner_md, lib_status],
-        )
+        ).then(**refresh_slots)
         save_pos_btn.click(
+            **GPU_QUEUE,
             fn=handle_save_positive_preset,
             inputs=[new_pos_name, positive_tech_prompt],
             outputs=lib_common_out + [new_pos_name, lib_status],
         )
-        import_lib_file.change(
-            fn=handle_import_library,
+        demo.load(fn=lambda: (*_library_refresh_outputs(), recipe_choices()),
+                  outputs=lib_common_out + [recipe_dd], **GPU_QUEUE).then(**refresh_slots)
+        refresh_library_btn.click(fn=lambda: (*_library_refresh_outputs(), recipe_choices()),
+                                  outputs=lib_common_out + [recipe_dd], **GPU_QUEUE).then(**refresh_slots)
+        merge_btn.click(
+            fn=handle_import_library, **GPU_QUEUE,
             inputs=[import_lib_file],
             outputs=lib_common_out + [compat_banner_md, lib_status],
-        )
+        ).then(fn=recipe_choices, outputs=recipe_dd).then(**refresh_slots)
 
         # Eventos da Aba 6 (Sistema)
         refresh_sys_btn.click(fn=ENGINE.get_status_text, outputs=[sys_status])
         clear_vram_btn.click(
+            **GPU_QUEUE,
             fn=lambda: (ENGINE.unload_all(), ENGINE.get_status_text(), get_recent_logs()),
             outputs=[sys_msg, sys_status, live_log_box],
         )
         clear_disk_btn.click(
+            **GPU_QUEUE,
             fn=lambda: (clear_disk_cache(), ENGINE.get_status_text(), get_recent_logs()),
             outputs=[sys_msg, sys_status, live_log_box],
         )
@@ -862,11 +947,13 @@ def build_ui() -> gr.Blocks:
             outputs=[sys_status, sys_msg, live_log_box],
         )
         preload_face_btn.click(
+            **GPU_QUEUE,
             fn=lambda c, o, v: preload_ip_adapter("face", c, o, v),
             inputs=[ckpt_dd, use_offload, use_vae_fp16_fix],
             outputs=[sys_status, sys_msg, live_log_box],
         )
         preload_plus_btn.click(
+            **GPU_QUEUE,
             fn=lambda c, o, v: preload_ip_adapter("plus", c, o, v),
             inputs=[ckpt_dd, use_offload, use_vae_fp16_fix],
             outputs=[sys_status, sys_msg, live_log_box],
@@ -880,8 +967,49 @@ def build_ui() -> gr.Blocks:
     return demo
 
 
+STUDIO_CSS = """
+.gradio-container { width: min(96vw, 1540px) !important; max-width: none !important; margin: 0 auto !important; }
+.dolly-head { display:flex; align-items:center; justify-content:space-between; padding:10px 3px 15px; }
+.dolly-head b { font-size:25px; letter-spacing:-1.1px; }
+.dolly-head span { color:#0d9488; font-weight:500; }
+.dolly-head small { font-size:12px; letter-spacing:.04em; opacity:.73; }
+#lora-panel .prose {padding:4px 12px; font-size:13px;}
+#preload {align-self:center; min-height:40px; margin: 12px 6px 0 0;}
+#compatibility {width:100%; min-width:0; overflow:hidden;}
+.matrix-card {padding:18px 22px; border:1px solid var(--border-color-primary); border-radius:16px; background:var(--block-background-fill); color:var(--body-text-color);}
+.matrix-card h3 {display:flex; justify-content:space-between; align-items:center; gap:12px; font-size:19px; margin:0 0 14px;}
+.matrix-card small {font-size:13px; font-weight:400; opacity:.8;}
+.matrix-card details {margin:12px 0 6px; font-size:14px; overflow-wrap:anywhere;}
+.matrix-card summary {cursor:pointer; font-weight:600;}
+.matrix-scroll {max-height: min(40vh,390px); overflow:auto; border-radius:10px; border:1px solid var(--border-color-primary);}
+#compatibility .matrix-scroll table {margin:0; padding:0; border:0; display:table; width:100%; min-width:950px; table-layout:fixed; border-collapse:separate; border-spacing:0;}
+#compatibility .matrix-scroll th, #compatibility .matrix-scroll td {border:0; padding:8px 12px; text-align:left; font-size:14px; line-height:1.4; vertical-align:middle; word-break:normal; overflow-wrap:anywhere; white-space:normal; border-bottom:1px solid var(--border-color-primary);}
+#compatibility .matrix-scroll th {position:sticky; top:0; z-index:1; background:#155e59; color:white; font-weight:600;}
+.matrix-scroll td:first-child {font-weight:600;}
+.matrix-scroll th:nth-child(1){width:23%} .matrix-scroll th:nth-child(2){width:13%}
+.matrix-scroll th:nth-child(3){width:20%} .matrix-scroll th:nth-child(4){width:24%}
+.matrix-scroll tr:nth-child(even) td {background:rgba(100,140,150,.07);}
+#workspace { gap:28px; padding-top:14px; }
+#controls, #viewer { gap:11px; }
+#controls { --block-title-background-fill:transparent; --block-title-padding:0; --block-title-text-color:var(--body-text-color-subdued); }
+#workspace .wrap { min-width:0; }
+#workspace input, #workspace textarea { font-family:system-ui,sans-serif; }
+#controls .wrap input { text-overflow:ellipsis; padding-right:24px; }
+#viewer { position:sticky; top:15px; align-self:flex-start; }
+#job-status { border-left:3px solid #0d9488; }
+#mainprompt textarea { font-size:16px; line-height:1.55; }
+#create-actions button { min-height:47px; font-weight:600; border-radius:12px; }
+#create-actions button.primary { background:#08796b; color:white; border-color:#08796b; }
+#create-actions button.primary:hover { background:#066459; }
+#job-status textarea { font-size:14px; font-weight:500; }
+#results { border-radius:16px; }
+@media(max-width:760px){#workspace {gap:16px} #results {height:340px !important} }
+"""
+
+
 def launch_app():
     demo = build_ui()
     demo.queue(default_concurrency_limit=1).launch(
-        share=True, inline=False, debug=True, show_error=True
+        share=True, inline=False, debug=True, show_error=True, css=STUDIO_CSS,
+        theme=gr.themes.Soft(primary_hue="teal", neutral_hue="slate", font=["system-ui", "sans-serif"])
     )

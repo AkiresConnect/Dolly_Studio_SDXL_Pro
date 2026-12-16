@@ -170,7 +170,9 @@ def compose_structured_prompt(
         if block:
             pos_parts.append(block)
 
-    _, style_neg = STYLE_PRESETS.get(style_key, ("", ""))
+    style_pos, style_neg = STYLE_PRESETS.get(style_key, ("", ""))
+    if style_pos:
+        pos_parts.append(style_pos)
     if (negative_base or "").strip():
         neg_parts.append(negative_base.strip())
     if style_neg:
