@@ -219,9 +219,9 @@ def apply_civitai_tokens(token_com: str, token_red: str):
     return ENGINE.get_status_text(), " | ".join(msgs), get_recent_logs()
 
 
-def preload_ip_adapter(mode: str, ckpt_id: str, use_offload: bool):
+def preload_ip_adapter(mode: str, ckpt_id: str, use_offload: bool, use_vae_fp16_fix: bool):
     ckpt = LIBRARY.get_checkpoint(ckpt_id)
-    ENGINE.ensure_base_model(ckpt["source"], bool(use_offload))
+    ENGINE.ensure_base_model(ckpt["source"], bool(use_offload), use_vae_fp16_fix=bool(use_vae_fp16_fix))
     ENGINE.ensure_ip_adapter(mode, 0.65)
     return ENGINE.get_status_text(), f"IP-Adapter ({mode}) baixado e pronto.", get_recent_logs()
 
@@ -237,9 +237,9 @@ def build_ui() -> gr.Blocks:
         else "Economizar VRAM (CPU Offload — opcional na L4 / 24GB)"
     )
 
-    with gr.Blocks(title="Dolly Studio SDXL Pro v3.1") as demo:
+    with gr.Blocks(title="Dolly Studio SDXL Pro v3.2") as demo:
         gr.Markdown(
-            f"## Dolly Studio SDXL Pro v3.1 — `{ENGINE.gpu_name}` ({ENGINE.vram_gb:.1f} GB) "
+            f"## Dolly Studio SDXL Pro v3.2 — `{ENGINE.gpu_name}` ({ENGINE.vram_gb:.1f} GB) "
             f"| Precisão: `{str(ENGINE.dtype).replace('torch.', '')}` | Prompts até 600 tokens"
         )
 
@@ -254,30 +254,31 @@ def build_ui() -> gr.Blocks:
                         choices=LIBRARY.get_checkpoint_choices(),
                         value="juggernaut_v9",
                         label="Modelo Base (Biblioteca)",
-                        scale=3,
+                        scale=4,
                     )
                     lora_dd = gr.Dropdown(
                         choices=LIBRARY.get_lora_choices(),
                         value="none",
                         label="LoRA Ativo (Biblioteca)",
-                        scale=3,
+                        scale=4,
                     )
                     lora_weight_slider = gr.Slider(
-                        0.1, 1.5, value=0.85, step=0.05, label="Peso LoRA", scale=1
+                        0.1, 1.5, value=0.85, step=0.05, label="Peso LoRA", scale=2, min_width=180
                     )
+                with gr.Row():
                     quality_profile = gr.Dropdown(
                         choices=QUALITY_PROFILE_CHOICES,
                         value="balanced",
                         label="Qualidade / Velocidade",
-                        scale=2,
+                        scale=3,
                     )
                     res_choice = gr.Dropdown(
                         choices=RESOLUTION_CHOICES,
                         value="sq_1024",
                         label="Formato",
-                        scale=2,
+                        scale=3,
                     )
-                    num_images = gr.Slider(1, 16, value=1, step=1, label="Qtd", scale=1)
+                    num_images = gr.Slider(1, 16, value=1, step=1, label="Quantidade no Lote", scale=2, min_width=180)
 
                 compat_banner_md = gr.Markdown(initial_compat)
 
@@ -651,10 +652,15 @@ def build_ui() -> gr.Blocks:
                         with gr.Row():
                             img_format = gr.Radio(["PNG", "JPEG", "WEBP"], value="PNG", label="Formato de Saída")
                             img_quality = gr.Slider(70, 100, value=95, step=1, label="Qualidade JPG/WEBP")
-                        use_offload = gr.Checkbox(
-                            value=ENGINE.recommended_offload,
-                            label=offload_label,
-                        )
+                        with gr.Row():
+                            use_offload = gr.Checkbox(
+                                value=ENGINE.recommended_offload,
+                                label=offload_label,
+                            )
+                            use_vae_fp16_fix = gr.Checkbox(
+                                value=False,
+                                label="Usar VAE FP16-Fix na T4 (decode mais rápido; desmarcado preserva VAE nativo)",
+                            )
 
                     with gr.Column(scale=1):
                         gr.Markdown("### Telemetria, Segurança e Manutenção")
@@ -737,7 +743,7 @@ def build_ui() -> gr.Blocks:
                 use_edited_final, edited_pos_prompt, edited_neg_prompt,
                 manual_accel, manual_sampler, manual_steps, manual_cfg, seed_in,
                 negative_base, anatomy_boost, use_family_tags, custom_w, custom_h,
-                manual_face_fix, face_strength, img_format, img_quality, use_offload,
+                manual_face_fix, face_strength, img_format, img_quality, use_offload, use_vae_fp16_fix,
             ],
             outputs=[
                 gallery, status_box, batch_state,
@@ -767,7 +773,7 @@ def build_ui() -> gr.Blocks:
                 edit_editor, edit_mode, ckpt_dd, lora_dd, lora_weight_slider,
                 edit_prompt, edit_translate, edit_strength, edit_blur, edit_face_fix,
                 manual_accel, manual_sampler, manual_steps, manual_cfg, seed_in,
-                negative_base, anatomy_boost, img_format, img_quality, use_offload,
+                negative_base, anatomy_boost, img_format, img_quality, use_offload, use_vae_fp16_fix,
             ],
             outputs=[edit_gallery, edit_status],
         )
@@ -778,7 +784,7 @@ def build_ui() -> gr.Blocks:
                 ref_mode, ref_image, auto_crop, ip_scale, target_editor, target_strength,
                 ckpt_dd, lora_dd, lora_weight_slider, ref_prompt, ref_translate, ref_res,
                 manual_accel, manual_sampler, manual_steps, manual_cfg, seed_in,
-                negative_base, anatomy_boost, img_format, img_quality, use_offload,
+                negative_base, anatomy_boost, img_format, img_quality, use_offload, use_vae_fp16_fix,
             ],
             outputs=[ref_gallery, ref_status],
         )
@@ -789,7 +795,7 @@ def build_ui() -> gr.Blocks:
                 multi_scene, multi_layout, multi_sub_a, multi_sub_b, multi_strength,
                 multi_res, multi_face_fix, multi_translate, ckpt_dd, lora_dd, lora_weight_slider,
                 manual_accel, manual_sampler, manual_steps, manual_cfg, seed_in,
-                negative_base, anatomy_boost, img_format, img_quality, use_offload,
+                negative_base, anatomy_boost, img_format, img_quality, use_offload, use_vae_fp16_fix,
             ],
             outputs=[multi_gallery, multi_status],
         )
@@ -856,13 +862,13 @@ def build_ui() -> gr.Blocks:
             outputs=[sys_status, sys_msg, live_log_box],
         )
         preload_face_btn.click(
-            fn=lambda c, o: preload_ip_adapter("face", c, o),
-            inputs=[ckpt_dd, use_offload],
+            fn=lambda c, o, v: preload_ip_adapter("face", c, o, v),
+            inputs=[ckpt_dd, use_offload, use_vae_fp16_fix],
             outputs=[sys_status, sys_msg, live_log_box],
         )
         preload_plus_btn.click(
-            fn=lambda c, o: preload_ip_adapter("plus", c, o),
-            inputs=[ckpt_dd, use_offload],
+            fn=lambda c, o, v: preload_ip_adapter("plus", c, o, v),
+            inputs=[ckpt_dd, use_offload, use_vae_fp16_fix],
             outputs=[sys_status, sys_msg, live_log_box],
         )
         drive_toggle.change(

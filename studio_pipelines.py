@@ -24,6 +24,7 @@ from studio_core import (
     prepare_sdxl_image,
     save_output_image,
     snap64,
+    translate_batch_pt_en,
     translate_text_pt_en,
     ui_log,
 )
@@ -66,12 +67,13 @@ def _prepare_model_and_lora(
     accel_mode: str,
     sampler_key: str,
     use_offload: bool,
+    use_vae_fp16_fix: bool = False,
     keep_ip_adapter: bool = False,
 ):
     ckpt = LIBRARY.get_checkpoint(ckpt_id)
     lora = LIBRARY.get_lora(lora_id)
 
-    pipe = ENGINE.ensure_base_model(ckpt["source"], bool(use_offload))
+    pipe = ENGINE.ensure_base_model(ckpt["source"], bool(use_offload), use_vae_fp16_fix=bool(use_vae_fp16_fix))
     if not keep_ip_adapter:
         ENGINE.ensure_ip_adapter(None)
 
@@ -140,7 +142,7 @@ def build_preview_prompt(
         use_lora_triggers=bool(auto_triggers),
         use_family_tags=bool(use_family_tags),
         translate_pt_en=bool(translate_pt),
-        translator_fn=translate_text_pt_en,
+        batch_translator_fn=translate_batch_pt_en,
         style_key=style_assist_key,
         anatomy_boost=bool(anatomy_boost),
         anatomy_boost_text=ANATOMY_NEGATIVE_BOOST,
@@ -245,6 +247,7 @@ def run_txt2img(
     img_format,
     img_quality,
     use_offload,
+    use_vae_fp16_fix,
     progress=gr.Progress(track_tqdm=False),
 ) -> Generator:
     STOP_EVENT.clear()
@@ -288,7 +291,7 @@ def run_txt2img(
                 use_lora_triggers=bool(auto_triggers),
                 use_family_tags=bool(use_family_tags),
                 translate_pt_en=bool(translate_pt),
-                translator_fn=translate_text_pt_en,
+                batch_translator_fn=translate_batch_pt_en,
                 style_key=style_assist_key,
                 anatomy_boost=bool(anatomy_boost),
                 anatomy_boost_text=ANATOMY_NEGATIVE_BOOST,
@@ -315,7 +318,7 @@ def run_txt2img(
         )
 
         pipe, ckpt, lora, lora_msg = _prepare_model_and_lora(
-            ckpt_id, lora_id, lora_weight, accel_mode, eff_sampler, bool(use_offload)
+            ckpt_id, lora_id, lora_weight, accel_mode, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix)
         )
 
         stats = estimate_prompt_tokens(pipe, final_prompt, final_negative)
@@ -498,6 +501,7 @@ def run_edit_inpaint(
     img_format,
     img_quality,
     use_offload,
+    use_vae_fp16_fix,
     progress=gr.Progress(track_tqdm=False),
 ):
     try:
@@ -516,7 +520,7 @@ def run_edit_inpaint(
         neg_final = f"{negative_base}, {ANATOMY_NEGATIVE_BOOST}" if anatomy_boost else negative_base
 
         _, ckpt, _, lora_msg = _prepare_model_and_lora(
-            ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload)
+            ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix)
         )
 
         base_prepared = prepare_sdxl_image(base_img, max_side=1024)
@@ -621,6 +625,7 @@ def run_ip_adapter_generation(
     img_format,
     img_quality,
     use_offload,
+    use_vae_fp16_fix,
     progress=gr.Progress(track_tqdm=False),
 ):
     try:
@@ -636,7 +641,7 @@ def run_ip_adapter_generation(
         neg_final = f"{negative_base}, {ANATOMY_NEGATIVE_BOOST}" if anatomy_boost else negative_base
 
         pipe, ckpt, _, _ = _prepare_model_and_lora(
-            ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload), keep_ip_adapter=True
+            ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix), keep_ip_adapter=True
         )
         ENGINE.ensure_ip_adapter(ref_mode, float(ip_scale))
 
@@ -760,6 +765,7 @@ def run_multi_subject_composer(
     img_format,
     img_quality,
     use_offload,
+    use_vae_fp16_fix,
     progress=gr.Progress(track_tqdm=False),
 ) -> Generator:
     results = []
@@ -773,9 +779,10 @@ def run_multi_subject_composer(
         neg_final = f"{negative_base}, {ANATOMY_NEGATIVE_BOOST}" if anatomy_boost else negative_base
         w, h = RESOLUTIONS.get(res_key, (1152, 896))
 
-        sc_en = translate_text_pt_en(scene_prompt) if translate_pt else (scene_prompt or "").strip()
-        sa_en = translate_text_pt_en(subject_a) if translate_pt else subject_a.strip()
-        sb_en = translate_text_pt_en(subject_b) if translate_pt else subject_b.strip()
+        if translate_pt:
+            sc_en, sa_en, sb_en = translate_batch_pt_en([scene_prompt or "", subject_a or "", subject_b or ""])
+        else:
+            sc_en, sa_en, sb_en = (scene_prompt or "").strip(), subject_a.strip(), subject_b.strip()
 
         seed_val = int(seed) if seed is not None else -1
         cur_seed = seed_val if seed_val >= 0 else random.randint(0, 2**31 - 1)
@@ -785,7 +792,7 @@ def run_multi_subject_composer(
         yield [], "Etapa 1/3: Gerando layout base unificado..."
 
         pipe, ckpt, _, _ = _prepare_model_and_lora(
-            ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload)
+            ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix)
         )
 
         pos_hint = {

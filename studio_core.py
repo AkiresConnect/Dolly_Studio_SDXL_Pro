@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -39,6 +40,7 @@ DRIVE_OUTPUT_DIR = "/content/drive/MyDrive/StudioSDXL_Outputs"
 CACHE_DIR = "/content/studio_cache"
 LORA_CACHE_DIR = os.path.join(CACHE_DIR, "loras")
 SDXL_BASE_REPO = "stabilityai/stable-diffusion-xl-base-1.0"
+VAE_FP16_FIX_REPO = "madebyollin/sdxl-vae-fp16-fix"
 MAX_PROMPT_CHUNKS = 8  # Ate 8 blocos x 75 tokens = 600 tokens uteis sem truncamento
 
 os.makedirs(DEFAULT_OUTPUT_DIR, exist_ok=True)
@@ -51,6 +53,8 @@ _UI_LOG_LOCK = threading.Lock()
 
 
 class _MemoryLogHandler(logging.Handler):
+    _studio_mem_handler = True
+
     def emit(self, record):
         try:
             ts = time.strftime("%H:%M:%S", time.localtime(record.created))
@@ -67,8 +71,9 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 logger = logging.getLogger("studio_sdxl")
-if not any(isinstance(h, _MemoryLogHandler) for h in logger.handlers):
-    logger.addHandler(_MemoryLogHandler())
+# Remove handlers de memoria antigos criados antes de importlib.reload()
+logger.handlers = [h for h in logger.handlers if not getattr(h, "_studio_mem_handler", False)]
+logger.addHandler(_MemoryLogHandler())
 
 
 def ui_log(message: str, level: str = "INFO"):
@@ -159,31 +164,136 @@ def check_cuda() -> Tuple[str, float, torch.dtype]:
     return name, vram, dtype
 
 
-def translate_text_pt_en(text: str) -> str:
-    """Traduz texto PT -> EN com source='pt' fixo (preserva tags ja em ingles), cache e aviso visivel."""
-    clean = (text or "").strip()
-    if not clean:
-        return ""
-    if clean in _TRANSLATION_CACHE:
-        return _TRANSLATION_CACHE[clean]
-    try:
-        from deep_translator import GoogleTranslator
+_GOOGLE_TR_COOLDOWN_UNTIL: float = 0.0
+_PT_DIACRITIC_RE = re.compile(r"[áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ]")
+# Apenas palavras estritamente portuguesas (sem cognatos identicos ao ingles como natural/camera)
+_PT_WORD_RE = re.compile(
+    r"\b("
+    r"com|sem|para|pelo|pela|pelos|pelas|uma|uns|umas|dos|das|nos|nas|num|numa|na|ao|aos|"
+    r"seu|sua|seus|suas|este|esta|esse|essa|aquele|aquela|entre|sobre|perto|longe|onde|como|muito|pouco|"
+    r"mulher|homem|jovem|menina|menino|garota|garoto|crianca|idoso|idosa|pessoa|pessoas|personagem|"
+    r"cabelo|cabelos|olho|olhos|rosto|pele|boca|labios|sorriso|sorrindo|olhando|"
+    r"sentada|sentado|andando|correndo|segurando|vestindo|usando|encostada|encostado|deitada|deitado|"
+    r"praia|rua|cidade|noite|dia|tarde|manha|chuva|vento|luz|luzes|sombra|sombras|fundo|"
+    r"carro|moto|casa|quarto|sala|janela|porta|floresta|arvore|arvores|mar|agua|ceu|nuvens|asfalto|"
+    r"camisa|camiseta|jaqueta|casaco|vestido|calca|saia|biquini|oculos|chapeu|sapato|tenis|roupa|roupas|"
+    r"braco|bracos|mao|maos|perna|pernas|corpo|cruzados|cruzadas|"
+    r"vermelho|vermelha|azul|verde|amarelo|amarela|preto|preta|branco|branca|cinza|roxo|roxa|prata|dourado|dourada|"
+    r"escuro|escura|claro|clara|longo|longa|curto|curta|grande|pequeno|pequena|molhado|molhada|"
+    r"cena|cenario|ambiente|foto|fotografia|retrato|desenho|estilo|lente|iluminacao|angulo|foco|desfocado|"
+    r"realista|bonito|bonita|lindo|linda|feliz|triste|serio|seria|bravo|brava|urbano|urbana"
+    r")\b",
+    re.IGNORECASE,
+)
 
-        translated = GoogleTranslator(source="pt", target="en").translate(clean)
-        result = (translated or clean).strip()
-        _TRANSLATION_CACHE[clean] = result
-        if result.lower() != clean.lower():
-            ui_log(f"Tradutor PT->EN: '{clean[:45]}' -> '{result[:45]}'")
-        return result
+
+def _looks_portuguese(text: str) -> bool:
+    """Detecta se o texto contem portugues (evita gastar requisicoes com presets/prompts ja em ingles)."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if _PT_DIACRITIC_RE.search(t):
+        return True
+    return bool(_PT_WORD_RE.search(t))
+
+
+def _translate_via_providers(items: List[str]) -> Tuple[List[str], str]:
+    """Tenta traduzir lista em lote via GoogleTranslator com fallback automatico para MyMemoryTranslator."""
+    global _GOOGLE_TR_COOLDOWN_UNTIL
+    from deep_translator import GoogleTranslator, MyMemoryTranslator
+
+    sep = "\n|||\n"
+    joined = sep.join(items)
+    now = time.time()
+    google_err = None
+
+    # 1. Tentativa primaria: GoogleTranslator (respeitando cooldown de rate-limit)
+    if now >= _GOOGLE_TR_COOLDOWN_UNTIL:
+        try:
+            tr_joined = GoogleTranslator(source="pt", target="en").translate(joined)
+            if tr_joined:
+                parts = [p.strip() for p in re.split(r"\s*\|\|\|\s*", tr_joined)]
+                if len(parts) == len(items):
+                    return parts, "Google"
+                if len(items) == 1:
+                    return [tr_joined.strip()], "Google"
+        except Exception as exc:
+            google_err = exc
+            if "too many requests" in str(exc).lower() or "429" in str(exc):
+                _GOOGLE_TR_COOLDOWN_UNTIL = time.time() + 300.0
+                ui_log("Google Translate em limite no IP compartilhado; alternando para MyMemory por 5 min.", "WARNING")
+
+    # 2. Fallback automatico: MyMemoryTranslator (batch curto ou por segmento PT)
+    try:
+        mm = MyMemoryTranslator(source="pt-BR", target="en-US")
+        if len(items) == 1:
+            res_single = (mm.translate(items[0]) or items[0]).strip()
+            return [res_single], "MyMemory"
+
+        if len(joined) <= 420:
+            tr_mm = mm.translate(joined)
+            if tr_mm:
+                parts = [p.strip() for p in re.split(r"\s*\|\|\|\s*", tr_mm)]
+                if len(parts) == len(items):
+                    return parts, "MyMemory"
+
+        out_items = []
+        for it in items:
+            res_it = (mm.translate(it) or it).strip()
+            out_items.append(res_it)
+        return out_items, "MyMemory"
+    except Exception as mm_exc:
+        detail = str(mm_exc) if google_err is None else f"Google: {google_err} | MyMemory: {mm_exc}"
+        raise RuntimeError(detail)
+
+
+def translate_batch_pt_en(texts: List[str]) -> List[str]:
+    """Traduz uma lista de blocos PT->EN em 1 chamada, pulando blocos ja em ingles e usando cache."""
+    results = [(t or "").strip() for t in texts]
+    pending_indices: List[int] = []
+    pending_texts: List[str] = []
+
+    for idx, clean in enumerate(results):
+        if not clean:
+            continue
+        if clean in _TRANSLATION_CACHE:
+            results[idx] = _TRANSLATION_CACHE[clean]
+            continue
+        if not _looks_portuguese(clean):
+            _TRANSLATION_CACHE[clean] = clean
+            continue
+        pending_indices.append(idx)
+        pending_texts.append(clean)
+
+    if not pending_texts:
+        return results
+
+    try:
+        translated_list, provider = _translate_via_providers(pending_texts)
+        changes = 0
+        for idx, orig, tr in zip(pending_indices, pending_texts, translated_list):
+            final_tr = (tr or orig).strip()
+            _TRANSLATION_CACHE[orig] = final_tr
+            results[idx] = final_tr
+            if final_tr.lower() != orig.lower():
+                changes += 1
+        if changes > 0:
+            ui_log(f"Tradutor PT->EN ({provider}): {changes} bloco(s) traduzido(s) em lote.")
+        return results
     except ImportError:
         ui_log(
-            "Tradutor indisponível: pacote 'deep-translator' não instalado. Reinicie o Launcher para instalar.",
+            "Tradutor indisponível: pacote 'deep-translator' não instalado. Reinicie o Launcher.",
             "WARNING",
         )
-        return clean
+        return results
     except Exception as exc:
-        ui_log(f"Falha na tradução PT->EN (mantido texto original): {exc}", "WARNING")
-        return clean
+        ui_log(f"Tradutor indisponível no momento (mantido texto original): {str(exc)[:180]}", "WARNING")
+        return results
+
+
+def translate_text_pt_en(text: str) -> str:
+    """Wrapper unitario sobre translate_batch_pt_en."""
+    return translate_batch_pt_en([text])[0]
 
 
 def _build_safe_cache_filename(url: str, default_ext: str = ".safetensors") -> str:
@@ -555,6 +665,8 @@ class StudioEngine:
         self.pipe: Optional[StableDiffusionXLPipeline] = None
         self.model_id: Optional[str] = None
         self.use_offload: bool = self.recommended_offload
+        self.use_vae_fp16_fix: bool = False
+        self.fp16_fix_vae = None
         self.active_sampler: Optional[str] = None
         self.active_lora_signature: Optional[str] = None
         self.active_peft_layers: int = 0
@@ -628,7 +740,10 @@ class StudioEngine:
         res = torch.cuda.memory_reserved(0) / (1024 ** 3)
         tok_com = self.civitai_token or os.environ.get("CIVITAI_TOKEN", "").strip()
         tok_red = self.civitai_red_token or os.environ.get("CIVITAI_RED_TOKEN", "").strip()
-        vae_mode = "float32 (estável p/ T4)" if self.dtype == torch.float16 else "bfloat16 nativo (L4)"
+        if self.dtype == torch.float16:
+            vae_mode = "FP16-Fix (T4 rápido)" if self.use_vae_fp16_fix else "Nativo + upcast auto (T4)"
+        else:
+            vae_mode = "bfloat16 nativo (L4)"
         return (
             f"GPU: {self.gpu_name} | Precisão: {str(self.dtype).replace('torch.', '')} | VAE: {vae_mode}\n"
             f"VRAM: {alloc:.2f} GB alocada / {res:.2f} GB reservada (Total: {self.vram_gb:.1f} GB)\n"
@@ -658,16 +773,37 @@ class StudioEngine:
         ui_log(msg)
         return msg
 
-    def _apply_vae_optimizations(self, pipe):
-        if hasattr(pipe, "vae") and pipe.vae is not None:
-            if hasattr(pipe.vae, "enable_slicing"):
-                pipe.vae.enable_slicing()
-            if hasattr(pipe.vae, "enable_tiling"):
-                pipe.vae.enable_tiling()
-            # Na T4 (float16), fixa VAE em float32 uma unica vez: evita imagens pretas e remove aviso upcast_vae.
-            # Na L4 (bfloat16), mantem bfloat16 nativo sem custo extra.
-            if self.dtype == torch.float16:
-                pipe.vae.to(dtype=torch.float32)
+    def _apply_vae_optimizations(self, pipe, use_vae_fp16_fix: bool = False):
+        if not hasattr(pipe, "vae") or pipe.vae is None:
+            return
+        # Na T4 (float16): nunca forcar vae.to(float32) manualmente (causa erro c10::Half vs float).
+        # Modo padrao: mantem VAE nativo em float16 com force_upcast=True gerenciado pelo diffusers.
+        # Modo opcional: carrega sdxl-vae-fp16-fix em float16 puro (mais rapido, sem upcast).
+        if self.dtype == torch.float16:
+            if use_vae_fp16_fix:
+                try:
+                    if self.fp16_fix_vae is None:
+                        ui_log("Carregando VAE FP16-Fix (madebyollin/sdxl-vae-fp16-fix) para T4...")
+                        self.fp16_fix_vae = AutoencoderKL.from_pretrained(
+                            VAE_FP16_FIX_REPO, torch_dtype=torch.float16
+                        )
+                    pipe.vae = self.fp16_fix_vae
+                    if hasattr(pipe.vae, "config"):
+                        pipe.vae.config.force_upcast = False
+                except Exception as exc:
+                    ui_log(f"Falha ao carregar VAE FP16-Fix (usando VAE nativo): {exc}", "WARNING")
+                    pipe.vae.to(dtype=torch.float16)
+                    if hasattr(pipe.vae, "config"):
+                        pipe.vae.config.force_upcast = True
+            else:
+                pipe.vae.to(dtype=torch.float16)
+                if hasattr(pipe.vae, "config"):
+                    pipe.vae.config.force_upcast = True
+
+        if hasattr(pipe.vae, "enable_slicing"):
+            pipe.vae.enable_slicing()
+        if hasattr(pipe.vae, "enable_tiling"):
+            pipe.vae.enable_tiling()
 
     def unload_all(self) -> str:
         if self.pipe is not None:
@@ -676,6 +812,9 @@ class StudioEngine:
         if self.image_encoder is not None:
             del self.image_encoder
             self.image_encoder = None
+        if self.fp16_fix_vae is not None:
+            del self.fp16_fix_vae
+            self.fp16_fix_vae = None
         self.model_id = None
         self.active_lora_signature = None
         self.active_peft_layers = 0
@@ -745,11 +884,15 @@ class StudioEngine:
                 )
             raise
 
-    def ensure_base_model(self, model_id: str, use_offload: bool) -> StableDiffusionXLPipeline:
+    def ensure_base_model(
+        self, model_id: str, use_offload: bool, use_vae_fp16_fix: bool = False
+    ) -> StableDiffusionXLPipeline:
+        eff_fp16_vae = bool(use_vae_fp16_fix) and (self.dtype == torch.float16)
         if (
             self.pipe is not None
             and self.model_id == model_id
             and self.use_offload == use_offload
+            and self.use_vae_fp16_fix == eff_fp16_vae
         ):
             return self.pipe
 
@@ -793,7 +936,7 @@ class StudioEngine:
                     use_safetensors=True,
                 )
 
-        self._apply_vae_optimizations(pipe)
+        self._apply_vae_optimizations(pipe, use_vae_fp16_fix=eff_fp16_vae)
         if use_offload:
             pipe.enable_model_cpu_offload()
         else:
@@ -802,6 +945,7 @@ class StudioEngine:
         self.pipe = pipe
         self.model_id = model_id
         self.use_offload = use_offload
+        self.use_vae_fp16_fix = eff_fp16_vae
         self.active_sampler = None
         self.active_lora_signature = None
         self.active_peft_layers = 0

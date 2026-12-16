@@ -130,19 +130,29 @@ def compose_structured_prompt(
     use_family_tags: bool = True,
     translate_pt_en: bool = True,
     translator_fn: Optional[Callable[[str], str]] = None,
+    batch_translator_fn: Optional[Callable[[List[str]], List[str]]] = None,
     style_key: str = "Livre (sem estilo extra)",
     anatomy_boost: bool = True,
     anatomy_boost_text: str = "",
 ) -> Tuple[str, str]:
     """Combina as 4 caixas separadas + triggers + tags de família em um prompt final otimizado para SDXL."""
 
-    def maybe_tr(txt: str) -> str:
-        t = (txt or "").strip()
-        if not t:
-            return ""
-        if translate_pt_en and translator_fn is not None:
-            return translator_fn(t)
-        return t
+    raw_blocks = [
+        (character_text or "").strip(),
+        (scene_action_text or "").strip(),
+        (environment_text or "").strip(),
+        (positive_tech_text or "").strip(),
+    ]
+
+    if translate_pt_en:
+        if batch_translator_fn is not None:
+            translated_blocks = batch_translator_fn(raw_blocks)
+        elif translator_fn is not None:
+            translated_blocks = [translator_fn(b) if b else "" for b in raw_blocks]
+        else:
+            translated_blocks = raw_blocks
+    else:
+        translated_blocks = raw_blocks
 
     pos_parts: List[str] = []
     neg_parts: List[str] = []
@@ -156,12 +166,7 @@ def compose_structured_prompt(
     if use_lora_triggers and (lora_triggers or "").strip():
         pos_parts.append(lora_triggers.strip())
 
-    char_en = maybe_tr(character_text)
-    scene_en = maybe_tr(scene_action_text)
-    env_en = maybe_tr(environment_text)
-    tech_en = maybe_tr(positive_tech_text)
-
-    for block in (char_en, scene_en, env_en, tech_en):
+    for block in translated_blocks:
         if block:
             pos_parts.append(block)
 
