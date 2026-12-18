@@ -1,0 +1,37 @@
+# Dolly Studio 4.0 — Requirements
+# Base
+gradio==6.33.1
+torch==2.5.0
+torchvision==0.20.0
+torchaudio==2.5.0
+xformers==0.0.29
+diffusers==0.43.0
+transformers==5.24.1
+accelerate==1.16.0
+huggingface-hub==1.33.0
+peft==0.22.0
+safetensors==0.5.3
+ftfy==6.2.0
+sentencepiece==0.2.0
+imageio==2.35.1
+imageio-ffmpeg==0.5.1
+psutil==6.1.0
+bitsandbytes==0.45.0
+einops==0.8.0
+omegaconf==2.3.0
+opencv-python-headless==4.10.0
+pillow==10.4.0
+numpy==1.26.4
+requests==2.32.3
+tqdm==4.66.5
+PyYAML==6.0.1
+
+# Vídeo - Modelos (instalados via git ou HF Hub)
+# wan22 @ git+https://github.com/Wan-Video/Wan2.2.git
+# cogvideox @ git+https://github.com/THUDM/CogVideo.git
+# ltx-video @ git+https://github.com/Lightricks/LTX-Video.git
+# hunyuan-video @ git+https://github.com/Tencent/HunyuanVideo.git
+
+# Pós-processamento (opcional)
+# realesrgan==0.3.0
+# rife-ncnn-vulkan (binário externo)
