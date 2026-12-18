@@ -71,14 +71,27 @@ class WildcardManager:
         return self._cache.get(name, [default] if default else [])
     
     def pick(self, name: str, count: int = 1, unique: bool = True) -> List[str]:
-        """Seleciona itens aleatórios com pesos."""
-        items = self.get(name)
-        weights = self._weights_cache.get(name, [1.0] * len(items))
-        if not items:
+        """Seleciona itens aleatórios respeitando pesos com ou sem repetição."""
+        items = list(self.get(name))
+        if not items or count <= 0:
             return []
-        if unique and count >= len(items):
-            return random.sample(items, len(items))
-        return random.choices(items, weights=weights, k=min(count, len(items))) if not unique else random.sample(items, min(count, len(items)))
+        raw_weights = self._weights_cache.get(name, [1.0] * len(items))
+        weights = [max(float(w), 1e-6) for w in raw_weights[: len(items)]]
+        if len(weights) < len(items):
+            weights.extend([1.0] * (len(items) - len(weights)))
+
+        if not unique:
+            return random.choices(items, weights=weights, k=count)
+
+        target = min(count, len(items))
+        pool_items = list(items)
+        pool_weights = list(weights)
+        chosen: List[str] = []
+        for _ in range(target):
+            idx = random.choices(range(len(pool_items)), weights=pool_weights, k=1)[0]
+            chosen.append(pool_items.pop(idx))
+            pool_weights.pop(idx)
+        return chosen
     
     def pick_one(self, name: str) -> str:
         """Seleciona um único item."""
@@ -447,20 +460,22 @@ def build_wildcard_browser(manager: WildcardManager = WILDCARD_MANAGER):
         def on_refresh():
             manager.load_all()
             return gr.update(choices=manager.list_all(), value=None)
-        
-        test_btn.click(on_test, [wildcard_list, test_count, test_mode], [test_output, preview_output])
-        refresh_wc.click(on_refresh, outputs=wildcard_list)
-        wildcard_list.change(
-            lambda x: gr.update(value=x), 
-            wildcard_list, 
-            wildcard_search
-        )
+
+        def on_filter(q: str):
+            term = (q or "").strip().lower()
+            all_wc = manager.list_all()
+            filtered = [w for w in all_wc if term in w.lower()] if term else all_wc
+            return gr.update(choices=filtered, value=filtered[0] if filtered else None)
+
+        test_btn.click(on_test, [wildcard_list, test_count, test_mode], [test_output, preview_output], queue=False)
+        refresh_wc.click(on_refresh, outputs=wildcard_list, queue=False)
+        wildcard_search.input(on_filter, wildcard_search, wildcard_list, queue=False)
     
     return wildcard_list, test_btn, test_output
 
 
 def insert_wildcard_buttons(target_textbox: gr.Textbox, manager: WildcardManager = WILDCARD_MANAGER):
-    """Adiciona botões rápidos para inserir wildcards comuns."""
+    """Adiciona botões rápidos para inserir wildcards comuns no prompt atual do usuário."""
     common_categories = [
         ("👤 Pessoa", "subject/person/"),
         ("🏞️ Ambiente", "environment/"),
@@ -469,25 +484,36 @@ def insert_wildcard_buttons(target_textbox: gr.Textbox, manager: WildcardManager
         ("✨ Qualidade", "quality/"),
         ("🌈 Cor", "color/"),
     ]
-    
+
+    dropdowns = []
     with gr.Row():
         for label, prefix in common_categories:
-            btn = gr.Button(label, size="sm", min_width=80)
             choices = [w for w in manager.list_all() if w.startswith(prefix)]
-            if choices:
-                dropdown = gr.Dropdown(choices=choices, value=None, label="", interactive=True, visible=False)
-                
-                def make_inserter(dd, tb):
-                    def insert(wc):
-                        if wc:
-                            current = tb.value or ""
-                            tb.value = current + f" __{wc}__"
-                            return gr.update(value=tb.value, visible=False), gr.update(value=current + f" __{wc}__")
-                        return gr.update(), gr.update()
-                    return insert
-                
-                btn.click(lambda: gr.update(visible=True), outputs=dropdown)
-                dropdown.input(make_inserter(dropdown, target_textbox), dropdown, [dropdown, target_textbox])
+            if not choices:
+                continue
+            btn = gr.Button(label, size="sm", min_width=80)
+            dropdowns.append((btn, choices, label))
+
+    created_dds = []
+    for btn, choices, label in dropdowns:
+        dd = gr.Dropdown(choices=choices, value=None, label=f"Inserir {label}", interactive=True, visible=False)
+        created_dds.append((btn, dd))
+
+    for idx, (btn, dd) in enumerate(created_dds):
+        def _toggle(active_idx=idx):
+            return [gr.update(visible=(j == active_idx), value=None) for j in range(len(created_dds))]
+
+        btn.click(_toggle, outputs=[d for _, d in created_dds], queue=False)
+
+        def _insert(wc: Optional[str], current_text: Optional[str]):
+            if not wc:
+                return gr.update(), gr.update()
+            base = (current_text or "").rstrip()
+            sep = ", " if base and not base.endswith((",", " ")) else (" " if base else "")
+            updated = f"{base}{sep}__{wc}__"
+            return gr.update(value=None, visible=False), updated
+
+        dd.input(_insert, [dd, target_textbox], [dd, target_textbox], queue=False)
 
 
 # ============================================================

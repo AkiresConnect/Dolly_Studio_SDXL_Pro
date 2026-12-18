@@ -70,7 +70,7 @@ class StudioLibrary:
         self._load_or_init()
     
     def _default_data(self) -> Dict[str, Any]:
-        return {"version": 4.0, "format": FORMAT, "recipes": {},
+        return {"version": 5.1, "format": FORMAT, "recipes": {},
                 "checkpoints": [dict(c) for c in BUILTIN_CHECKPOINTS],
                 "loras": [], "video_loras": {}, "positive_presets": dict(DEFAULT_POSITIVE_PRESETS)}
     
@@ -132,7 +132,7 @@ class StudioLibrary:
         self.positive_presets = merged
     
     def payload(self) -> Dict:
-        return dict(version=4.0, format=FORMAT, checkpoints=self.checkpoints,
+        return dict(version=5.1, format=FORMAT, checkpoints=self.checkpoints,
                     loras=self.loras, video_loras=self.video_loras,
                     positive_presets=self.positive_presets, recipes=self.recipes)
     
@@ -239,8 +239,10 @@ class StudioLibrary:
     def edit_lora(self, lid, name, source, base, family, triggers, weight):
         item = self.get_lora(lid)
         if not item or not name.strip() or not source.strip(): raise ValueError("Escolha um LoRA e informe nome e origem.")
+        if family == "Auto (detectar)":
+            family = LORA_FAMILY_CHOICES[0]
         if family not in LORA_FAMILY_CHOICES: raise ValueError("Escolha uma família.")
-        automatic = family == LORA_FAMILY_CHOICES[0]
+        automatic = family.startswith("Auto")
         if automatic:
             family = infer_sdxl_family(base, triggers.split(","), name)
             if family == "Não identificada" and source.strip() == item["source"] and not item.get("manual_family"):
@@ -265,11 +267,11 @@ class StudioLibrary:
         
         checkpoints = "".join(f'<li>{escape(c["name"])} · {escape(c["family"])} — {escape(c["source"].split("?")[0])}</li>' for c in self.checkpoints)
         return (f'<section class="matrix-card"><h3>LoRAs Imagem ({len(self.loras)})</h3>'
-                '<table><thead><tr><th>LoRA</th><th>Família</th><th>Base</th><th>Checkpoints</th><th>Triggers</th></tr></thead><tbody>'
-                + "".join(rows) + '</tbody></table>'
-                + f'<h3>LoRAs Vídeo ({len(self.video_loras)})</h3>'
-                + '<table><thead><tr><th>LoRA</th><th>Modelo</th><th>Modalidade</th><th>Base Hint</th></tr></thead><tbody>'
-                + "".join(vrows) + '</tbody></table>'
+                '<div class="matrix-scroll"><table><thead><tr><th>LoRA</th><th>Família</th><th>Base</th><th>Checkpoints</th><th>Triggers</th></tr></thead><tbody>'
+                + "".join(rows) + '</tbody></table></div>'
+                + f'<h3 style="margin-top:14px">LoRAs Vídeo ({len(self.video_loras)})</h3>'
+                + '<div class="matrix-scroll"><table><thead><tr><th>LoRA</th><th>Modelo</th><th>Modalidade</th><th>Base Hint</th></tr></thead><tbody>'
+                + "".join(vrows) + '</tbody></table></div>'
                 + f'<details><summary>Checkpoints ({len(self.checkpoints)})</summary><ul>{checkpoints}</ul></details>'
                 + f'<small>{escape(self.sync_status)}</small></section>')
     
@@ -325,7 +327,7 @@ class StudioLibrary:
             details = info["summary"]
             if base_hint: details += f" | Treinado em: {base_hint}"
             if info.get("trigger_words"): details += f" | Tags: {', '.join(info['trigger_words'][:6])}"
-        final_family = family_override if family_override and family_override != "Auto (detectar do arquivo)" else detected_family
+        final_family = family_override if (family_override and not family_override.startswith("Auto")) else detected_family
         if final_family == "Não identificada":
             final_family = infer_sdxl_family(base_hint, [t.strip() for t in trig_final.split(",") if t.strip()], label)
         new_id = _slugify(label, "lora")

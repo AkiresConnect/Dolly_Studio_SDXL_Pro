@@ -1,8 +1,9 @@
-# studio_core.py — Core do Dolly Studio 5.1
+# studio_core.py — Core do Dolly Studio 5.1 (SDXL + Vídeo Unificado)
 # Encoding: UTF-8
 from collections import deque
 import gc
 import hashlib
+import json
 import logging
 import math
 import os
@@ -14,10 +15,11 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 import cv2
 import numpy as np
+import requests
 import torch
 from PIL import Image, ImageFilter
 from diffusers import (
@@ -37,6 +39,9 @@ from transformers import (
     CLIPVisionModelWithProjection,
 )
 
+from studio_download import DOWNLOADS, fetch, monitor, prepare_repo, repo_folder, repo_ready, report
+from studio_storage import create_batch_zip, save_output_image
+
 # Diretórios e constantes
 ROOT_DIR = os.environ.get("DOLLY_ROOT", "/content")
 DEFAULT_OUTPUT_DIR = os.path.join(ROOT_DIR, "studio_outputs")
@@ -48,8 +53,11 @@ SDXL_BASE_REPO = "stabilityai/stable-diffusion-xl-base-1.0"
 VAE_FP16_FIX_REPO = "madebyollin/sdxl-vae-fp16-fix"
 MAX_PROMPT_CHUNKS = 8
 
-for d in (DEFAULT_OUTPUT_DIR, CACHE_DIR, LORA_CACHE_DIR, VIDEO_LORA_CACHE_DIR):
-    os.makedirs(d, exist_ok=True)
+CIVITAI_TOKEN: str = os.environ.get("CIVITAI_TOKEN", "").strip()
+CIVITAI_RED_TOKEN: str = os.environ.get("CIVITAI_RED_TOKEN", "").strip()
+
+for _dir_path in (DEFAULT_OUTPUT_DIR, CACHE_DIR, LORA_CACHE_DIR, VIDEO_LORA_CACHE_DIR):
+    os.makedirs(_dir_path, exist_ok=True)
 
 LOG_PATH = os.path.join(DEFAULT_OUTPUT_DIR, "studio.log")
 UI_LOG_BUFFER: deque = deque(maxlen=200)
@@ -99,7 +107,7 @@ def clear_ui_logs() -> str:
 
 
 # Job control
-_jobs: Dict[str, threading.Event] = {}
+_jobs: Dict[Optional[str], threading.Event] = {}
 _job_lock = threading.Lock()
 
 
@@ -130,34 +138,46 @@ PERSIST_VIDEO = os.getenv("DOLLY_VIDEO_DRIVE") == "1"
 _TRANSLATION_CACHE: Dict[str, str] = {}
 
 RESOLUTIONS = {
-    "sq_1024": (1024, 1024), "port_896": (896, 1152), "feed_896": (896, 1088),
-    "story_768": (768, 1344), "land_1152": (1152, 896), "dslr_1216": (1216, 832),
-    "cine_1344": (1344, 768), "custom": (1024, 1024),
+    "sq_1024": (1024, 1024),
+    "port_896": (896, 1152),
+    "feed_896": (896, 1088),
+    "story_768": (768, 1344),
+    "land_1152": (1152, 896),
+    "dslr_1216": (1216, 832),
+    "cine_1344": (1344, 768),
+    "custom": (1024, 1024),
 }
 RESOLUTION_CHOICES = [
-    ("Quadrado 1024²", "sq_1024"), ("Retrato 3:4 (896x1152)", "port_896"),
-    ("Feed Vertical 4:5 (896x1088)", "feed_896"), ("Stories 9:16 (768x1344)", "story_768"),
-    ("Paisagem 4:3 (1152x896)", "land_1152"), ("Camera DSLR 3:2 (1216x832)", "dslr_1216"),
-    ("Cinema 16:9 (1344x768)", "cine_1344"), ("Personalizado", "custom"),
+    ("Quadrado · 1024²", "sq_1024"),
+    ("Retrato 3:4 (896x1152)", "port_896"),
+    ("Feed Vertical 4:5 (896x1088)", "feed_896"),
+    ("Stories 9:16 (768x1344)", "story_768"),
+    ("Paisagem 4:3 (1152x896)", "land_1152"),
+    ("Câmera DSLR 3:2 (1216x832)", "dslr_1216"),
+    ("Cinema 16:9 (1344x768)", "cine_1344"),
+    ("Personalizado", "custom"),
 ]
 
 SAMPLER_CHOICES = [
-    ("DPM++ 2M Karras (Padrao)", "dpmpp_2m_karras"),
-    ("DPM++ 2M SDE Karras (Textura/Foto)", "dpmpp_sde_karras"),
-    ("Euler a (Criativo/Ilustracao)", "euler_a"),
+    ("DPM++ 2M Karras (Padrão)", "dpmpp_2m_karras"),
+    ("DPM++ 2M SDE Karras (Textura / Foto)", "dpmpp_sde_karras"),
+    ("Euler a (Criativo / Ilustração)", "euler_a"),
     ("Euler Trailing (Lightning)", "euler_trailing"),
 ]
 
 ACCEL_CHOICES = [
-    ("Desativado (Qualidade maxima)", "none"),
+    ("Desativado (Qualidade máxima)", "none"),
     ("SDXL-Lightning 4 Passos (Turbo)", "lightning_4"),
-    ("SDXL-Lightning 8 Passos (Rapido)", "lightning_8"),
+    ("SDXL-Lightning 8 Passos (Rápido)", "lightning_8"),
 ]
 
 QUALITY_PROFILE_CHOICES = [
-    ("Turbo 4p (Rascunho)", "turbo_4"), ("Rapido 8p (Teste)", "fast_8"),
-    ("Previa 16 passos", "preview"), ("Padrao (28p)", "balanced"),
-    ("Alta + Face Fix (38p)", "quality"), ("Manual", "manual"),
+    ("Turbo 4p (Rascunho)", "turbo_4"),
+    ("Rápido 8p (Teste)", "fast_8"),
+    ("Prévia 16 passos", "preview"),
+    ("Padrão (28p)", "balanced"),
+    ("Alta + Face Fix (38p)", "quality"),
+    ("Manual", "manual"),
 ]
 
 ANATOMY_NEGATIVE_BOOST = (
@@ -169,10 +189,10 @@ ANATOMY_NEGATIVE_BOOST = (
 
 def check_cuda() -> Tuple[str, float, torch.dtype]:
     if os.getenv("DOLLY_CPU_TEST") == "1":
-        return "CPU de teste", 0, torch.float32
+        return "CPU de teste", 0.0, torch.float32
     if not torch.cuda.is_available():
         raise RuntimeError(
-            "GPU CUDA nao detectada. Va em 'Tempo de execucao -> Alterar tipo de tempo de execucao', "
+            "GPU CUDA não detectada. Vá em 'Tempo de execução -> Alterar tipo de tempo de execução', "
             "selecione GPU T4/L4/A100 e execute novamente."
         )
     name = torch.cuda.get_device_name(0)
@@ -187,15 +207,15 @@ def check_cuda() -> Tuple[str, float, torch.dtype]:
     return name, vram, dtype
 
 
-# Traducao PT->EN
+# Tradução PT->EN
 _GOOGLE_TR_COOLDOWN_UNTIL: float = 0.0
 _PT_DIACRITIC_RE = re.compile(r"[áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ]")
 _PT_WORD_RE = re.compile(
     r"\b("
     r"com|sem|para|pelo|pela|pelos|pelas|uma|uns|umas|dos|das|nos|nas|num|numa|na|ao|aos|"
-    r"seu|sua|seus|suas|este|esta|essa|essa|aquele|aquela|entre|sobre|perto|longe|onde|como|muito|pouco|"
+    r"seu|sua|seus|suas|este|esta|essa|aquele|aquela|entre|sobre|perto|longe|onde|como|muito|pouco|"
     r"mulher|homem|jovem|menina|menino|garota|garoto|crianca|idoso|idosa|pessoa|pessoas|personagem|"
-    r"cabelo|cabelos|olho|olhos|rosto|pele|boca|labiose|sorriso|sorrindo|olhando|"
+    r"cabelo|cabelos|olho|olhos|rosto|pele|boca|labios|sorriso|sorrindo|olhando|"
     r"sentada|sentado|andando|correndo|segurando|vestindo|usando|encostada|encostado|deitada|deitado|"
     r"praia|rua|cidade|noite|dia|tarde|manha|chuva|vento|luz|luzes|sombra|sombras|fundo|"
     r"gato|gata|gatos|cachorro|cachorros|dormindo|jardim|carro|moto|casa|quarto|sala|janela|porta|floresta|arvore|arvores|mar|agua|ceu|nuvens|asfalto|"
@@ -205,7 +225,8 @@ _PT_WORD_RE = re.compile(
     r"escuro|escura|claro|clara|longo|longa|curto|curta|grande|pequeno|pequena|molhado|molhada|"
     r"cena|cenario|ambiente|foto|fotografia|retrato|desenho|estilo|lente|iluminacao|angulo|foco|desfocado|"
     r"realista|bonito|bonita|lindo|linda|feliz|triste|serio|seria|bravo|brava|urbano|urbana"
-    r")\b", re.IGNORECASE,
+    r")\b",
+    re.IGNORECASE,
 )
 
 
@@ -221,9 +242,8 @@ def _looks_portuguese(text: str) -> bool:
 def _translate_via_providers(items: List[str]) -> Tuple[List[str], str]:
     global _GOOGLE_TR_COOLDOWN_UNTIL
     if time.time() < _GOOGLE_TR_COOLDOWN_UNTIL:
-        raise RuntimeError("Tradutor em pausa apos falha de rede")
+        raise RuntimeError("Tradutor em pausa após falha de rede")
     try:
-        import requests
         response = requests.get(
             "https://translate.googleapis.com/translate_a/single",
             params={"client": "gtx", "sl": "pt", "tl": "en", "dt": "t", "q": "\n|||\n".join(items)},
@@ -238,42 +258,48 @@ def _translate_via_providers(items: List[str]) -> Tuple[List[str], str]:
         _GOOGLE_TR_COOLDOWN_UNTIL = time.time() + 30
     if len(items) == 1 and len(items[0].encode()) <= 500:
         try:
-            import requests
-            r = requests.get("https://api.mymemory.translated.net/get",
-                             params={"q": items[0], "langpair": "pt|en"}, timeout=(2, 3))
+            r = requests.get(
+                "https://api.mymemory.translated.net/get",
+                params={"q": items[0], "langpair": "pt|en"},
+                timeout=(2, 3),
+            )
             data = r.json()
             if data.get("responseStatus") == 200 and not data.get("quotaFinished"):
                 return [data["responseData"]["translatedText"]], "MyMemory"
         except Exception:
             pass
-    raise RuntimeError("Sem resposta valida do tradutor")
+    raise RuntimeError("Sem resposta válida do tradutor")
 
 
-def translate_batch_pt_en(texts: List[str], force=False) -> List[str]:
+def translate_batch_pt_en(texts: List[str], force: bool = False) -> List[str]:
     results = [(t or "").strip() for t in texts]
     pending_indices, pending_texts = [], []
-    for idx, clean in enumerate(results):
-        if not clean:
+    for idx, clean_txt in enumerate(results):
+        if not clean_txt:
             continue
-        if clean in _TRANSLATION_CACHE:
-            results[idx] = _TRANSLATION_CACHE[clean]
+        if clean_txt in _TRANSLATION_CACHE:
+            results[idx] = _TRANSLATION_CACHE[clean_txt]
             continue
-        if not force and not _looks_portuguese(clean):
+        if not force and not _looks_portuguese(clean_txt):
             continue
         pending_indices.append(idx)
-        pending_texts.append(clean)
+        pending_texts.append(clean_txt)
     if not pending_texts:
         return results
     try:
         translated_list, provider = _translate_via_providers(pending_texts)
+        changes = 0
         for idx, orig, tr in zip(pending_indices, pending_texts, translated_list):
             final_tr = (tr or orig).strip()
             _TRANSLATION_CACHE[orig] = final_tr
             results[idx] = final_tr
-        ui_log(f"Tradutor PT->EN ({provider}): {len([t for t in translated_list if t.lower()!=orig.lower()])} bloco(s)")
+            if final_tr.lower() != orig.lower():
+                changes += 1
+        if changes > 0:
+            ui_log(f"Tradutor PT->EN ({provider}): {changes} bloco(s) traduzido(s).")
         return results
     except Exception as exc:
-        ui_log(f"Tradutor indisponivel: {exc}", "WARNING")
+        ui_log(f"Tradutor indisponível: {exc}", "WARNING")
         return results
 
 
@@ -281,11 +307,14 @@ def translate_text_pt_en(text: str) -> str:
     return translate_batch_pt_en([text])[0]
 
 
-# Utilitarios de arquivo/download
+# Utilitários de arquivo/download
 def _build_safe_cache_filename(url: str, default_ext: str = ".safetensors") -> str:
     parsed = urlparse(url)
-    params = sorted((k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-                    if k.lower() not in {"token", "api_key", "access_token"})
+    params = sorted(
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in {"token", "api_key", "access_token"}
+    )
     origin = parsed._replace(query=urlencode(params), fragment="").geturl()
     key = hashlib.sha256(origin.encode()).hexdigest()[:24]
     stem = os.path.basename(parsed.path.rstrip("/")).removesuffix(default_ext)
@@ -331,7 +360,6 @@ def checkpoint_target(source: str) -> Path:
         return directory / _build_safe_cache_filename(normalize_download(source))
     if os.path.isdir(source) or source.endswith(".safetensors") or os.path.isabs(source):
         return Path(source)
-    from studio_download import repo_folder
     return repo_folder(source, weights_root())
 
 
@@ -340,11 +368,110 @@ def cached_checkpoint(source: str) -> bool:
     if target.is_file():
         return target.stat().st_size > 0
     if target.is_dir():
-        return (target / "model_index.json").is_file()
+        return (target / "model_index.json").is_file() if os.path.isdir(source) else repo_ready(target)
     return False
 
 
-# Inspecao de arquivos safetensors (SDXL + Video)
+def download_with_curl(
+    url: str,
+    dest_dir: str,
+    civitai_token: str = "",
+    civitai_red_token: str = "",
+    default_ext: str = ".safetensors",
+) -> str:
+    """Baixa pesos com retomada HTTP em links diretos."""
+    url = normalize_download(url)
+    url_final, _, _ = resolve_civitai_url_and_token(
+        url, civitai_token=civitai_token, civitai_red_token=civitai_red_token
+    )
+    os.makedirs(dest_dir, exist_ok=True)
+    fname = _build_safe_cache_filename(url_final, default_ext=default_ext)
+    local_path = os.path.join(dest_dir, fname)
+
+    if PERSIST_WEIGHTS:
+        if not os.path.isdir(os.path.dirname(DRIVE_OUTPUT_DIR)):
+            raise RuntimeError("Monte o Drive ou desative PESOS_NO_DRIVE no Launcher.")
+        folder = "loras" if dest_dir == LORA_CACHE_DIR else "checkpoints"
+        dest_dir = os.path.join(DRIVE_OUTPUT_DIR, "pesos", folder)
+        os.makedirs(dest_dir, exist_ok=True)
+        local_path = os.path.join(dest_dir, fname)
+
+    if os.path.isfile(local_path):
+        try:
+            with safe_open(local_path, framework="pt", device="cpu") as sf:
+                if sf.keys():
+                    ui_log(f"Usando cache {'Drive' if PERSIST_WEIGHTS else 'Colab'}: {fname}")
+                    return local_path
+        except Exception:
+            ui_log(f"Cache ilegível. Baixando novamente {fname}.", "WARNING")
+
+    ui_log(f"Baixando {fname}...")
+    fetch(url_final, local_path, fname[:44], headers={"User-Agent": "Mozilla/5.0"})
+    ui_log(f"Download validado: {fname} ({os.path.getsize(local_path) / 2**20:.1f} MB)")
+    return local_path
+
+
+def download_checkpoint(source: str, token: str = "", red_token: str = "") -> str:
+    """Baixa checkpoint apenas para disco sem ocupar a GPU."""
+    if PERSIST_WEIGHTS and not os.path.isdir(os.path.dirname(DRIVE_OUTPUT_DIR)):
+        raise RuntimeError("Monte o Drive ou desative PESOS_NO_DRIVE.")
+    if source.startswith("http"):
+        path = download_with_curl(source, CACHE_DIR, token, red_token)
+        report("Validando checkpoint SDXL")
+        info = inspect_safetensors_file(path)
+        if info["kind"] != "unknown" and (not info["compatible_sdxl"] or not info["kind"].startswith("checkpoint")):
+            raise ValueError("Arquivo incompatível com checkpoint SDXL. " + info["summary"])
+        return f"{os.path.getsize(path) / 1e9:.2f} GB em disco"
+    if os.path.isabs(source) or source.endswith(".safetensors") or os.path.isdir(source):
+        if not cached_checkpoint(source):
+            raise ValueError("Arquivo ou diretório local indisponível.")
+        return "Arquivo local"
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", source):
+        raise ValueError("Use um link direto ou o identificador autor/modelo do Hugging Face.")
+    folder = Path(prepare_repo(source, weights_root()))
+    manifest = json.loads((folder / ".ready.json").read_text(encoding="utf-8"))
+    return f"{sum(manifest.values()) / 1e9:.2f} GB em disco"
+
+
+def get_disk_usage_text(path: str = ROOT_DIR) -> str:
+    try:
+        total, _, free = shutil.disk_usage(path)
+        cache_bytes = 0
+        for root, _, files in os.walk(CACHE_DIR):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                if os.path.isfile(fp):
+                    cache_bytes += os.path.getsize(fp)
+        return (
+            f"Disco livre: {free / (1024**3):.1f} GB / {total / (1024**3):.1f} GB "
+            f"| Cache local: {cache_bytes / (1024**3):.2f} GB"
+        )
+    except Exception:
+        return "Disco: indisponível"
+
+
+def clear_disk_cache() -> str:
+    with DOWNLOADS.lock:
+        if DOWNLOADS.busy():
+            return "Há downloads em andamento. Aguarde ou cancele antes de limpar o cache."
+        removed = 0
+        freed = 0
+        for root, _, files in os.walk(CACHE_DIR):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                if os.path.isfile(fp):
+                    freed += os.path.getsize(fp)
+                    os.remove(fp)
+                    removed += 1
+        msg = (
+            f"Cache de disco limpo: {removed} arquivo(s) removido(s), "
+            f"{freed / (1024**3):.2f} GB liberados. Seus links na Biblioteca foram mantidos."
+        )
+        ui_log(msg)
+        return msg
+
+
+# Inspeção de arquivos safetensors (SDXL + Vídeo)
 def _extract_top_tags_from_metadata(meta: Dict[str, str], limit: int = 8) -> List[str]:
     tags = []
     for key in ("modelspec.trigger_words", "ss_trigger_words", "trigger_words"):
@@ -357,7 +484,9 @@ def _extract_top_tags_from_metadata(meta: Dict[str, str], limit: int = 8) -> Lis
     return tags[:limit]
 
 
-def infer_sdxl_family(base_model_hint: str, trigger_words: Optional[List[str]] = None, filename: str = "") -> str:
+def infer_sdxl_family(
+    base_model_hint: str, trigger_words: Optional[List[str]] = None, filename: str = ""
+) -> str:
     combined = f"{base_model_hint or ''} {filename or ''}".lower()
     tags_low = " ".join(trigger_words or []).lower()
     if any(k in combined for k in ("pony", "autismmix", "pdxl", "tponynai")) or "score_9" in tags_low:
@@ -366,43 +495,67 @@ def infer_sdxl_family(base_model_hint: str, trigger_words: Optional[List[str]] =
         return "NoobAI"
     if any(k in combined for k in ("illustrious", "ilxl", "wai-nsfw", "wai_nsfw", "hassaku_xl_illustrious", "rouwei")):
         return "Illustrious"
-    if any(k in combined for k in ("sd_xl_base", "sdxl", "juggernaut", "realvis", "animagine",
-                                     "dreamshaperxl", "protovision", "copax", "stable-diffusion-xl")):
+    if any(
+        k in combined
+        for k in (
+            "sd_xl_base",
+            "sdxl",
+            "juggernaut",
+            "realvis",
+            "animagine",
+            "dreamshaperxl",
+            "protovision",
+            "copax",
+            "stable-diffusion-xl",
+        )
+    ):
         return "SDXL 1.0"
-    return "Nao identificada"
+    return "Não identificada"
 
 
 def infer_video_family(keys: List[str], metadata: Dict) -> str:
     joined = " ".join(keys).lower()
     base_model = metadata.get("ss_sd_model_name", "") or metadata.get("modelspec.base_model", "")
-    if any(k in joined for k in ("transformer_blocks", "patch_embed", "time_embed")) and "wan" in (joined + base_model).lower():
-        return "Wan 2.2"
-    if any(k in joined for k in ("cogvideo", "cog_video")):
+    combined = f"{joined} {base_model}".lower()
+    if any(k in joined for k in ("transformer_blocks", "patch_embed", "time_embed")) and "wan" in combined:
+        return "Wan"
+    if "wan" in base_model.lower():
+        return "Wan"
+    if any(k in combined for k in ("cogvideo", "cog_video")):
         return "CogVideoX"
-    if any(k in joined for k in ("ltx", "cap_embedder")):
+    if any(k in combined for k in ("ltx", "cap_embedder")):
         return "LTX Video"
-    if any(k in joined for k in ("double_stream_blocks", "single_stream_blocks")):
+    if any(k in combined for k in ("double_stream_blocks", "single_stream_blocks", "hunyuan")):
         return "HunyuanVideo"
-    if any(k in joined for k in ("krea", "krea_video")):
+    if any(k in combined for k in ("krea", "krea_video")):
         return "Krea"
-    if any(k in joined for k in ("minimax", "h3_video")):
+    if any(k in combined for k in ("minimax", "h3_video")):
         return "MiniMax"
-    if any(k in joined for k in ("flux", "double_blocks", "single_blocks")):
+    if any(k in combined for k in ("flux", "double_blocks", "single_blocks")):
         return "FLUX"
-    if any(k in joined for k in ("qwen", "qwen_image")):
+    if any(k in combined for k in ("qwen", "qwen_image")):
         return "Qwen Image"
-    if any(k in joined for k in ("zimage", "z_image")):
+    if any(k in combined for k in ("zimage", "z_image")):
         return "Z-Image"
-    return "Nao identificada"
+    return "Não identificada"
 
 
 def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
     info: Dict[str, Any] = {
-        "path": file_path, "size_mb": round(os.path.getsize(file_path) / (1024 * 1024), 1),
-        "kind": "unknown", "compatible_sdxl": False, "family": "Nao identificada",
-        "has_clip_l": False, "has_clip_g": False, "has_vae": False,
-        "base_model_hint": "", "trigger_words": [], "summary": "",
-        "is_video_model": False, "video_family": "", "video_modalities": [],
+        "path": file_path,
+        "size_mb": round(os.path.getsize(file_path) / (1024 * 1024), 1),
+        "kind": "unknown",
+        "compatible_sdxl": False,
+        "family": "Não identificada",
+        "has_clip_l": False,
+        "has_clip_g": False,
+        "has_vae": False,
+        "base_model_hint": "",
+        "trigger_words": [],
+        "summary": "",
+        "is_video_model": False,
+        "video_family": "",
+        "video_modalities": [],
     }
     try:
         with safe_open(file_path, framework="pt", device="cpu") as f:
@@ -410,30 +563,42 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
             meta = f.metadata() or {}
     except Exception as exc:
         info["kind"] = "corrupted"
-        info["summary"] = f"Arquivo .safetensors invalido: {exc}"
+        info["summary"] = f"Arquivo .safetensors inválido: {exc}"
         return info
 
-    info["base_model_hint"] = meta.get("ss_sd_model_name") or meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or ""
+    info["base_model_hint"] = (
+        meta.get("ss_sd_model_name")
+        or meta.get("ss_base_model_version")
+        or meta.get("modelspec.architecture")
+        or ""
+    )
     info["trigger_words"] = _extract_top_tags_from_metadata(meta)
     info["family"] = infer_sdxl_family(info["base_model_hint"], info["trigger_words"], os.path.basename(file_path))
     info["video_family"] = infer_video_family(keys, meta)
-    info["is_video_model"] = info["video_family"] != "Nao identificada"
+    info["is_video_model"] = info["video_family"] != "Não identificada"
 
     is_flux_or_dit = any(
         k.startswith(("double_blocks.", "single_blocks.", "lora_transformer_", "transformer.single_transformer_blocks"))
-        or ".double_blocks." in k or "joint_blocks." in k or "cap_embedder." in k
+        or ".double_blocks." in k
+        or "joint_blocks." in k
+        or "cap_embedder." in k
         for k in keys
     )
     if is_flux_or_dit:
         info["kind"] = "incompatible_dit"
         info["compatible_sdxl"] = False
-        info["summary"] = "Arquitetura FLUX/SD3/DiT detectada. Suportado: SDXL/Illustrious/NoobAI/Pony + Modelos de Video."
+        info["summary"] = "Arquitetura FLUX/SD3/DiT detectada. Use a seção de Vídeo para adaptadores DiT."
         return info
 
     is_lycoris = any((".hada_w" in k or ".lokr_w" in k or ".dora_scale" in k) for k in keys)
     is_lora = any(
-        ("lora_down" in k or "lora_up" in k or "lora_A" in k or "lora_B" in k or
-         k.startswith(("lora_unet_", "lora_te1_", "lora_te2_", "lora_te_")))
+        (
+            "lora_down" in k
+            or "lora_up" in k
+            or "lora_A" in k
+            or "lora_B" in k
+            or k.startswith(("lora_unet_", "lora_te1_", "lora_te2_", "lora_te_"))
+        )
         for k in keys
     )
     has_base_unet = any(
@@ -443,8 +608,14 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
 
     if (is_lora or is_lycoris) and not has_base_unet:
         is_sdxl_lora = any(
-            ("lora_te2_" in k or "text_encoder_2" in k or "label_emb" in k or "add_embedding" in k or
-             "input_blocks_4_1_transformer_blocks_1" in k or "down_blocks_1_attentions_0_transformer_blocks_1" in k)
+            (
+                "lora_te2_" in k
+                or "text_encoder_2" in k
+                or "label_emb" in k
+                or "add_embedding" in k
+                or "input_blocks_4_1_transformer_blocks_1" in k
+                or "down_blocks_1_attentions_0_transformer_blocks_1" in k
+            )
             for k in keys
         )
         if any(tag in info["base_model_hint"].lower() for tag in ("sdxl", "xl", "illustrious", "noob", "pony")):
@@ -453,22 +624,30 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
         if is_lycoris:
             info["kind"] = "lora_lycoris"
             info["compatible_sdxl"] = False
-            info["summary"] = "LyCORIS (LoHa/LoKr/DoRA) detectado. Suportamos apenas LoRA padrao."
+            info["summary"] = "LyCORIS (LoHa/LoKr/DoRA) detectado. Suportamos apenas LoRA padrão."
             return info
         if is_sdxl_lora:
             info["kind"] = "lora_sdxl"
             info["compatible_sdxl"] = True
-            info["summary"] = f"LoRA SDXL valido ({info['size_mb']} MB | Familia: {info['family']})."
+            info["summary"] = f"LoRA SDXL válido ({info['size_mb']} MB | Família: {info['family']})."
+        elif info["is_video_model"]:
+            info["kind"] = "lora_video"
+            info["compatible_sdxl"] = False
+            info["summary"] = f"LoRA de Vídeo detectado ({info['video_family']}). Cadastre em Vídeo · Modelos e LoRAs."
         else:
             info["kind"] = "lora_sd15"
             info["compatible_sdxl"] = False
-            info["summary"] = "LoRA SD 1.5 detectado (incompativel com SDXL)."
+            info["summary"] = "LoRA SD 1.5 detectado (incompatível com SDXL)."
         return info
 
     if has_base_unet:
         has_sdxl_marker = any(
-            ("conditioner.embedders.1" in k or "model.diffusion_model.label_emb" in k or
-             "text_encoder_2" in k or "unet.add_embedding" in k)
+            (
+                "conditioner.embedders.1" in k
+                or "model.diffusion_model.label_emb" in k
+                or "text_encoder_2" in k
+                or "unet.add_embedding" in k
+            )
             for k in keys
         )
         if not has_sdxl_marker:
@@ -494,10 +673,10 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
     if info["is_video_model"]:
         info["kind"] = "video_checkpoint"
         info["compatible_sdxl"] = False
-        info["summary"] = f"Checkpoint de video detectado: {info['video_family']}."
+        info["summary"] = f"Checkpoint de vídeo detectado: {info['video_family']}."
         return info
 
-    info["summary"] = f"Formato nao reconhecido ({info['size_mb']} MB)."
+    info["summary"] = f"Formato não reconhecido ({info['size_mb']} MB)."
     return info
 
 
@@ -537,11 +716,15 @@ class StudioEngine(BaseEngine):
         self.use_drive = False
         self.civitai_token: str = os.environ.get("CIVITAI_TOKEN", "").strip()
         self.civitai_red_token: str = os.environ.get("CIVITAI_RED_TOKEN", "").strip()
-        ui_log(f"StudioEngine: {self.gpu_name} ({self.vram_gb:.1f}GB) | {self.dtype} | Offload: {self.recommended_offload}")
+        ui_log(
+            f"StudioEngine: {self.gpu_name} ({self.vram_gb:.1f}GB) | {self.dtype} | Offload: {self.recommended_offload}"
+        )
 
     def set_civitai_token(self, token: str) -> str:
+        global CIVITAI_TOKEN
         clean = (token or "").strip()
         self.civitai_token = clean
+        CIVITAI_TOKEN = clean
         if clean:
             os.environ["CIVITAI_TOKEN"] = clean
             masked = f"...{clean[-4:]}" if len(clean) >= 4 else "***"
@@ -553,8 +736,10 @@ class StudioEngine(BaseEngine):
         return msg
 
     def set_civitai_red_token(self, token: str) -> str:
+        global CIVITAI_RED_TOKEN
         clean = (token or "").strip()
         self.civitai_red_token = clean
+        CIVITAI_RED_TOKEN = clean
         if clean:
             os.environ["CIVITAI_RED_TOKEN"] = clean
             masked = f"...{clean[-4:]}" if len(clean) >= 4 else "***"
@@ -567,7 +752,7 @@ class StudioEngine(BaseEngine):
 
     def _mask_token(self, tok: str) -> str:
         if not tok:
-            return "Nao configurado"
+            return "Não configurado"
         return f"OK (***{tok[-4:]})" if len(tok) >= 4 else "OK"
 
     def get_status_text(self) -> str:
@@ -578,27 +763,29 @@ class StudioEngine(BaseEngine):
         if self.device == "cpu":
             vae_mode = "CPU de teste"
         elif self.dtype == torch.float16:
-            vae_mode = "FP16-Fix (T4 rapido)" if self.use_vae_fp16_fix else "Nativo + upcast auto (T4)"
+            vae_mode = "FP16-Fix (T4 rápido)" if self.use_vae_fp16_fix else "Nativo + upcast auto (T4)"
         else:
             vae_mode = "bfloat16 nativo (L4/A100)"
+        peer_txt = f"\n{self.peer.get_status_text()}" if self.peer is not None else ""
         return (
-            f"GPU: {self.gpu_name} | Precisao: {str(self.dtype).replace('torch.', '')} | VAE: {vae_mode}\n"
+            f"GPU: {self.gpu_name} | Precisão: {str(self.dtype).replace('torch.', '')} | VAE: {vae_mode}\n"
             f"VRAM: {alloc:.2f} GB alocada / {res:.2f} GB reservada (Total: {self.vram_gb:.1f} GB)\n"
-            f"Modelo ativo: {self.model_id or 'Nenhum (carrega sob demanda)'} | CPU Offload: {self.use_offload}\n"
+            f"{get_disk_usage_text()}\n"
+            f"Modelo SDXL ativo: {self.model_id or 'Nenhum (carrega sob demanda)'} | CPU Offload: {self.use_offload}\n"
             f"Adaptadores/LoRA: {self.active_adapters_desc} (Camadas PEFT: {self.active_peft_layers})\n"
             f"IP-Adapter: {self.ip_adapter_mode or 'Descarregado'}\n"
             f"Civitai .com: {self._mask_token(tok_com)} | Civitai .red: {self._mask_token(tok_red)}\n"
-            f"Pasta de saida: {self.output_dir}"
+            f"Pasta de saída: {self.output_dir}{peer_txt}"
         )
 
     def set_drive_mode(self, enable: bool) -> str:
         if enable:
-            if not os.path.exists("/content/drive/MyDrive"):
-                return "Google Drive nao montado. Marque MONTAR_GOOGLE_DRIVE no Launcher."
+            if not os.path.exists(os.path.dirname(DRIVE_OUTPUT_DIR)):
+                return "Google Drive não montado. Marque MONTAR_GOOGLE_DRIVE no Launcher."
             os.makedirs(DRIVE_OUTPUT_DIR, exist_ok=True)
             self.output_dir = DRIVE_OUTPUT_DIR
             self.use_drive = True
-            msg = f"Salvamento automatico no Google Drive ATIVADO: {self.output_dir}"
+            msg = f"Salvamento automático no Google Drive ATIVADO: {self.output_dir}"
         else:
             self.output_dir = DEFAULT_OUTPUT_DIR
             self.use_drive = False
@@ -647,34 +834,35 @@ class StudioEngine(BaseEngine):
         self.active_sampler = None
         self.ip_adapter_mode = None
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         ui_log("StudioEngine: VRAM limpa.")
-        return "Modelos descarregados e VRAM limpa."
+        return "Modelos SDXL descarregados e VRAM limpa."
 
     def _load_single_file_with_fallback(self, ckpt_path: str) -> StableDiffusionXLPipeline:
         meta_info = inspect_safetensors_file(ckpt_path)
         kind = meta_info["kind"]
-        if kind in ("lora_sdxl", "lora_sd15", "lora_lycoris"):
+        if kind in ("lora_sdxl", "lora_sd15", "lora_lycoris", "lora_video"):
             raise ValueError(
-                f"Este arquivo e um LoRA ({meta_info['size_mb']} MB), nao um Checkpoint Base! "
-                "Cadastre na secao de LoRAs da Aba 5 (Biblioteca)."
+                f"Este arquivo é um LoRA ({meta_info['size_mb']} MB), não um Checkpoint Base! "
+                "Cadastre na seção de LoRAs da Aba 5 (Biblioteca)."
             )
         if not meta_info["compatible_sdxl"] and kind not in ("unknown",):
             raise ValueError(meta_info["summary"])
 
         extra_kwargs: Dict[str, Any] = {}
         if not meta_info["has_clip_l"]:
-            ui_log("Checkpoint sem CLIP-L embutido — injetando text_encoder padrao SDXL 1.0.")
+            ui_log("Checkpoint sem CLIP-L embutido — injetando text_encoder padrão SDXL 1.0.")
             extra_kwargs["text_encoder"] = CLIPTextModel.from_pretrained(
                 SDXL_BASE_REPO, subfolder="text_encoder", torch_dtype=self.dtype
             )
         if not meta_info["has_clip_g"]:
-            ui_log("Checkpoint sem CLIP-G embutido — injetando text_encoder_2 padrao SDXL 1.0.")
+            ui_log("Checkpoint sem CLIP-G embutido — injetando text_encoder_2 padrão SDXL 1.0.")
             extra_kwargs["text_encoder_2"] = CLIPTextModelWithProjection.from_pretrained(
                 SDXL_BASE_REPO, subfolder="text_encoder_2", torch_dtype=self.dtype
             )
         if kind in ("checkpoint_sdxl", "checkpoint_sdxl_no_clip") and not meta_info["has_vae"]:
-            ui_log("Checkpoint sem VAE embutido — injetando VAE padrao SDXL 1.0.")
+            ui_log("Checkpoint sem VAE embutido — injetando VAE padrão SDXL 1.0.")
             extra_kwargs["vae"] = AutoencoderKL.from_pretrained(
                 SDXL_BASE_REPO, subfolder="vae", torch_dtype=self.dtype
             )
@@ -686,7 +874,7 @@ class StudioEngine(BaseEngine):
         except Exception as exc:
             err_name = type(exc).__name__
             if "SingleFileComponentError" in err_name or "CLIPTextModel" in str(exc):
-                ui_log(f"Retry com fallback explicito de CLIP/VAE: {exc}", "WARNING")
+                ui_log(f"Retry com fallback explícito de CLIP/VAE: {exc}", "WARNING")
                 te1 = extra_kwargs.get("text_encoder") or CLIPTextModel.from_pretrained(
                     SDXL_BASE_REPO, subfolder="text_encoder", torch_dtype=self.dtype
                 )
@@ -697,8 +885,12 @@ class StudioEngine(BaseEngine):
                     SDXL_BASE_REPO, subfolder="vae", torch_dtype=self.dtype
                 )
                 return StableDiffusionXLPipeline.from_single_file(
-                    ckpt_path, torch_dtype=self.dtype, use_safetensors=True,
-                    text_encoder=te1, text_encoder_2=te2, vae=vae
+                    ckpt_path,
+                    torch_dtype=self.dtype,
+                    use_safetensors=True,
+                    text_encoder=te1,
+                    text_encoder_2=te2,
+                    vae=vae,
                 )
             raise
 
@@ -715,9 +907,8 @@ class StudioEngine(BaseEngine):
         ):
             return self.pipe
 
-        from studio_download import DOWNLOADS
         if DOWNLOADS.busy(model_id):
-            raise ValueError("Este checkpoint esta na fila de downloads. Use um modelo disponivel enquanto baixa.")
+            raise ValueError("Este checkpoint está na fila de downloads. Use um modelo disponível enquanto baixa.")
 
         if self.pipe is not None:
             del self.pipe
@@ -728,29 +919,36 @@ class StudioEngine(BaseEngine):
             self.active_sampler = None
             self.ip_adapter_mode = None
             gc.collect()
-            torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         t0 = time.time()
         ui_log(f"Carregando checkpoint base: {model_id} (CPU Offload={use_offload})")
         if model_id.endswith(".safetensors") or model_id.startswith("http"):
             ckpt_path = (
                 download_with_curl(
-                    model_id, CACHE_DIR,
-                    civitai_token=self.civitai_token, civitai_red_token=self.civitai_red_token
-                ) if model_id.startswith("http") else model_id
+                    model_id,
+                    CACHE_DIR,
+                    civitai_token=self.civitai_token,
+                    civitai_red_token=self.civitai_red_token,
+                )
+                if model_id.startswith("http")
+                else model_id
             )
             pipe = self._load_single_file_with_fallback(ckpt_path)
-        elif model_id in ("RunDiffusion/Juggernaut-XL-v9", "SG161222/RealVisXL_V4.0",
-                          "cagliostrolab/animagine-xl-3.1") or os.path.isdir(model_id) or cached_checkpoint(model_id):
+        elif (
+            model_id in ("RunDiffusion/Juggernaut-XL-v9", "SG161222/RealVisXL_V4.0", "cagliostrolab/animagine-xl-3.1")
+            or os.path.isdir(model_id)
+            or cached_checkpoint(model_id)
+        ):
             storage = CACHE_DIR
             if PERSIST_WEIGHTS and not os.path.isdir(model_id):
                 if not os.path.isdir(os.path.dirname(DRIVE_OUTPUT_DIR)):
-                    raise RuntimeError("Drive de pesos nao montado.")
+                    raise RuntimeError("Drive de pesos não montado.")
                 storage = os.path.join(DRIVE_OUTPUT_DIR, "pesos")
-            from studio_download import prepare_repo
             local = model_id if os.path.isdir(model_id) else prepare_repo(model_id, storage)
             pipe = StableDiffusionXLPipeline.from_pretrained(
-                local, dtype=self.dtype, local_files_only=True, use_safetensors=True
+                local, torch_dtype=self.dtype, local_files_only=True, use_safetensors=True
             )
         else:
             try:
@@ -766,6 +964,7 @@ class StudioEngine(BaseEngine):
         if use_offload:
             pipe.enable_model_cpu_offload()
         else:
+            report("Transferindo modelo para " + self.device.upper())
             pipe.to(self.device)
 
         self.pipe = pipe
@@ -782,9 +981,7 @@ class StudioEngine(BaseEngine):
         return pipe
 
     def apply_scheduler(self, sampler_key: str):
-        if self.pipe is None:
-            return
-        if self.active_sampler == sampler_key:
+        if self.pipe is None or self.active_sampler == sampler_key:
             return
         cfg = dict(self.scheduler_base)
         if sampler_key == "dpmpp_2m_karras":
@@ -823,13 +1020,13 @@ class StudioEngine(BaseEngine):
                         counts["total"] += 1
         return counts
 
-    def ensure_lora(self, accel_mode, custom_lora=None, custom_weight=.8, custom_label="", extras=()):
+    def ensure_lora(self, accel_mode, custom_lora=None, custom_weight=0.8, custom_label="", extras=()):
         if self.pipe is None:
             raise RuntimeError("Carregue o modelo primeiro.")
         specs = []
         if accel_mode in ("lightning_4", "lightning_8"):
             steps = accel_mode[-1]
-            specs.append(("lightning", accel_mode, 1., f"Lightning {steps}p"))
+            specs.append(("lightning", accel_mode, 1.0, f"Lightning {steps}p"))
         if custom_lora:
             specs.append(("custom", custom_lora, round(float(custom_weight), 3), custom_label or "LoRA"))
         for index, item in enumerate(extras, 2):
@@ -849,27 +1046,28 @@ class StudioEngine(BaseEngine):
                     self.pipe.unload_lora_weights()
                 self.active_lora_signature = None
                 for key, source, weight, name in specs:
-                    ui_log(f"Carregando {name}")
+                    report(f"Carregando {name}")
                     if key == "lightning":
                         self.pipe.load_lora_weights(
-                            "ByteDance/SDXL-Lightning", adapter_name=key,
-                            weight_name=f"sdxl_lightning_{source[-1]}step_lora.safetensors")
+                            "ByteDance/SDXL-Lightning",
+                            adapter_name=key,
+                            weight_name=f"sdxl_lightning_{source[-1]}step_lora.safetensors",
+                        )
                         continue
                     path = source
                     if source.startswith("http"):
-                        from studio_core import download_with_curl
                         path = download_with_curl(source, LORA_CACHE_DIR, self.civitai_token, self.civitai_red_token)
                     if os.path.isfile(path) and path.endswith(".safetensors"):
                         info = inspect_safetensors_file(path)
                         if info["kind"].startswith("checkpoint"):
-                            raise ValueError(f"{name} e um checkpoint. Selecione um LoRA.")
+                            raise ValueError(f"{name} é um checkpoint. Selecione um LoRA.")
                         if not info["compatible_sdxl"] and info["kind"] != "unknown":
                             raise ValueError(f"{name} · {info['summary']}")
-                    ui_log(f"Aplicando LoRA · {name}")
+                    report(f"Aplicando LoRA · {name}")
                     self.pipe.load_lora_weights(path, adapter_name=key)
                     counts = self._count_active_peft_layers(key)
                     if not counts["total"] and key not in self.pipe.get_active_adapters():
-                        raise ValueError(f"{name} nao ativou nenhuma camada PEFT.")
+                        raise ValueError(f"{name} não ativou nenhuma camada PEFT.")
                     ui_log(f"{name} · UNet {counts['unet']} · CLIP {counts['te1'] + counts['te2']}")
                 self.active_peft_layers = self._count_active_peft_layers()["total"] if names else 0
             if names:
@@ -914,7 +1112,7 @@ class StudioEngine(BaseEngine):
                 )
                 self.feature_extractor = CLIPImageProcessor()
             if not self.use_offload:
-                self.image_encoder.to("cuda")
+                self.image_encoder.to(self.device)
             self.pipe.register_modules(
                 image_encoder=self.image_encoder,
                 feature_extractor=self.feature_extractor,
@@ -926,8 +1124,10 @@ class StudioEngine(BaseEngine):
             )
             ui_log(f"Carregando IP-Adapter: {weight_name}")
             self.pipe.load_ip_adapter(
-                "h94/IP-Adapter", subfolder="sdxl_models", weight_name=weight_name,
-                image_encoder_folder=None
+                "h94/IP-Adapter",
+                subfolder="sdxl_models",
+                weight_name=weight_name,
+                image_encoder_folder=None,
             )
             if self.use_offload:
                 self.pipe.enable_model_cpu_offload()
@@ -935,7 +1135,6 @@ class StudioEngine(BaseEngine):
         self.pipe.set_ip_adapter_scale(float(scale))
 
     def get_img2img_pipe(self):
-        from diffusers import AutoPipelineForImage2Image
         sub = AutoPipelineForImage2Image.from_pipe(self.pipe)
         if self.ip_adapter_mode is not None and self.image_encoder is not None:
             sub.register_modules(image_encoder=self.image_encoder, feature_extractor=self.feature_extractor)
@@ -944,7 +1143,6 @@ class StudioEngine(BaseEngine):
         return sub
 
     def get_inpaint_pipe(self):
-        from diffusers import AutoPipelineForInpainting
         sub = AutoPipelineForInpainting.from_pipe(self.pipe)
         if self.ip_adapter_mode is not None and self.image_encoder is not None:
             sub.register_modules(image_encoder=self.image_encoder, feature_extractor=self.feature_extractor)
@@ -956,7 +1154,7 @@ class StudioEngine(BaseEngine):
 ENGINE = StudioEngine()
 
 
-# Prompt encoding (long prompts)
+# ---------- Codificador de Prompts Longos (até 600 tokens / 8 blocos CLIP — compatível com CPU Offload) ----------
 def _chunk_ids(tokenizer, text: str, max_chunks: int) -> List[List[int]]:
     bos = tokenizer.bos_token_id
     eos = tokenizer.eos_token_id
@@ -964,62 +1162,251 @@ def _chunk_ids(tokenizer, text: str, max_chunks: int) -> List[List[int]]:
     ids = tokenizer(text, add_special_tokens=False, truncation=False).input_ids
     max_tokens = max_chunks * 75
     ids = ids[:max_tokens]
-    chunks = [ids[i:i+75] for i in range(0, len(ids), 75)] or [[]]
+    chunks = [ids[i : i + 75] for i in range(0, len(ids), 75)] or [[]]
     while len(chunks) < max_chunks:
         chunks.append([])
-    return [[bos] + c + [eos] + [pad]*(75-len(c)) for c in chunks[:max_chunks]]
+    return [[bos] + c + [eos] + [pad] * (75 - len(c)) for c in chunks[:max_chunks]]
 
 
-def estimate_prompt_tokens(pipe, prompt: str, negative_prompt: str = "") -> Dict:
+def estimate_prompt_tokens(pipe, prompt: str, negative_prompt: str = "") -> Dict[str, Any]:
     p, n = (prompt or "").strip(), (negative_prompt or "").strip()
-    if pipe and hasattr(pipe, "tokenizer") and hasattr(pipe, "tokenizer_2"):
+    if pipe is not None and hasattr(pipe, "tokenizer") and hasattr(pipe, "tokenizer_2"):
         try:
-            pos_tok = max(len(pipe.tokenizer(p, add_special_tokens=False, truncation=False).input_ids),
-                          len(pipe.tokenizer_2(p, add_special_tokens=False, truncation=False).input_ids))
-            neg_tok = max(len(pipe.tokenizer(n, add_special_tokens=False, truncation=False).input_ids),
-                          len(pipe.tokenizer_2(n, add_special_tokens=False, truncation=False).input_ids))
-            chunks = min(max(math.ceil(max(pos_tok, neg_tok, 1)/75), 1), MAX_PROMPT_CHUNKS)
-            return {"estimated": False, "pos": pos_tok, "neg": neg_tok, "chunks": chunks, "max_tokens": MAX_PROMPT_CHUNKS*75}
+            pos_tok = max(
+                len(pipe.tokenizer(p, add_special_tokens=False, truncation=False).input_ids),
+                len(pipe.tokenizer_2(p, add_special_tokens=False, truncation=False).input_ids),
+            )
+            neg_tok = max(
+                len(pipe.tokenizer(n, add_special_tokens=False, truncation=False).input_ids),
+                len(pipe.tokenizer_2(n, add_special_tokens=False, truncation=False).input_ids),
+            )
+            chunks = min(max(math.ceil(max(pos_tok, neg_tok, 1) / 75), 1), MAX_PROMPT_CHUNKS)
+            return {
+                "estimated": False,
+                "pos": pos_tok,
+                "neg": neg_tok,
+                "chunks": chunks,
+                "max_tokens": MAX_PROMPT_CHUNKS * 75,
+            }
         except Exception:
             pass
     pos_est = int(len(p.replace(",", " , ").split()) * 1.15) if p else 0
     neg_est = int(len(n.replace(",", " , ").split()) * 1.15) if n else 0
-    chunks = min(max(math.ceil(max(pos_est, neg_est, 1)/75), 1), MAX_PROMPT_CHUNKS)
-    return {"estimated": True, "pos": pos_est, "neg": neg_est, "chunks": chunks, "max_tokens": MAX_PROMPT_CHUNKS*75}
+    chunks = min(max(math.ceil(max(pos_est, neg_est, 1) / 75), 1), MAX_PROMPT_CHUNKS)
+    return {
+        "estimated": True,
+        "pos": pos_est,
+        "neg": neg_est,
+        "chunks": chunks,
+        "max_tokens": MAX_PROMPT_CHUNKS * 75,
+    }
 
 
-def build_prompt_kwargs(pipe, prompt: str, negative_prompt: str, cfg: float) -> Dict:
+def build_prompt_kwargs(pipe, prompt: str, negative_prompt: str, cfg: float) -> Dict[str, Any]:
+    """Codifica prompts longos (até 600 tokens / 8 blocos CLIP) em lote por encoder com suporte a CPU Offload."""
     prompt = (prompt or "").strip()
     negative_prompt = (negative_prompt or "").strip()
+
     try:
         n1 = len(pipe.tokenizer(prompt, add_special_tokens=False, truncation=False).input_ids)
         n2 = len(pipe.tokenizer_2(prompt, add_special_tokens=False, truncation=False).input_ids)
-        chunks = max(n1, n2, 1)
-    except Exception:
-        chunks = max(len(prompt.split()) * 1.15, 1)
-    chunks = min(math.ceil(chunks / 75), MAX_PROMPT_CHUNKS)
+        nn1 = len(pipe.tokenizer(negative_prompt, add_special_tokens=False, truncation=False).input_ids)
+        nn2 = len(pipe.tokenizer_2(negative_prompt, add_special_tokens=False, truncation=False).input_ids)
+        max_tok = max(n1, n2, nn1 if cfg > 1 else 0, nn2 if cfg > 1 else 0, 1)
+        max_chunks = min(max(math.ceil(max_tok / 75), 1), MAX_PROMPT_CHUNKS)
 
-    prompt_embeds_list, pooled_list = [], []
-    neg_embeds_list, neg_pooled_list = [], []
+        if max_chunks <= 1:
+            ui_log(f"Prompt codificado (nativo): {max(n1, n2)} tokens pos / {max(nn1, nn2)} tokens neg (1 bloco CLIP).")
+            return {"prompt": prompt, "negative_prompt": negative_prompt}
 
-    for i in range(chunks):
-        start, end = i*75, (i+1)*75
-        p_chunk = prompt[start:end] if i < len(prompt) else ""
-        n_chunk = negative_prompt[start:end] if i < len(negative_prompt) else ""
+        exec_dev = getattr(pipe, "_execution_device", None)
+        if exec_dev is None or (isinstance(exec_dev, torch.device) and exec_dev.type == "meta"):
+            exec_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        elif isinstance(exec_dev, str):
+            exec_dev = torch.device(exec_dev)
 
-        with torch.no_grad():
-            pos_emb, pos_pool = pipe.encode_prompt(p_chunk, prompt_2=p_chunk, device=pipe.device)
-            prompt_embeds_list.append(pos_emb)
-            pooled_list.append(pos_pool)
-            if cfg > 1:
-                neg_emb, neg_pool = pipe.encode_prompt(n_chunk, prompt_2=n_chunk, device=pipe.device)
-                neg_embeds_list.append(neg_emb)
-                neg_pooled_list.append(neg_pool)
+        dtype = pipe.unet.dtype if getattr(pipe, "unet", None) is not None else torch.float16
 
-    prompt_embeds = torch.cat(prompt_embeds_list, dim=1)
-    pooled_prompt_embeds = torch.cat(pooled_list, dim=1)
-    kwargs = {"prompt_embeds": prompt_embeds, "pooled_prompt_embeds": pooled_prompt_embeds}
-    if cfg > 1:
-        kwargs["negative_prompt_embeds"] = torch.cat(neg_embeds_list, dim=1)
-        kwargs["negative_pooled_prompt_embeds"] = torch.cat(neg_pooled_list, dim=1)
-    return kwargs
+        pos_c1 = _chunk_ids(pipe.tokenizer, prompt, max_chunks)
+        pos_c2 = _chunk_ids(pipe.tokenizer_2, prompt, max_chunks)
+        use_neg = float(cfg) > 1.0
+        neg_c1 = _chunk_ids(pipe.tokenizer, negative_prompt, max_chunks) if use_neg else None
+        neg_c2 = _chunk_ids(pipe.tokenizer_2, negative_prompt, max_chunks) if use_neg else None
+
+        with torch.inference_mode():
+            t1_all = torch.tensor(
+                pos_c1 + (neg_c1 if use_neg else []), dtype=torch.long, device=exec_dev
+            )
+            o1 = pipe.text_encoder(t1_all, output_hidden_states=True)
+            h1_all = o1.hidden_states[-2].to(device=exec_dev, dtype=dtype)
+            h1_pos = h1_all[:max_chunks].reshape(1, max_chunks * 77, -1)
+            h1_neg = h1_all[max_chunks:].reshape(1, max_chunks * 77, -1) if use_neg else None
+
+            t2_all = torch.tensor(
+                pos_c2 + (neg_c2 if use_neg else []), dtype=torch.long, device=exec_dev
+            )
+            o2 = pipe.text_encoder_2(t2_all, output_hidden_states=True)
+            h2_all = o2.hidden_states[-2].to(device=exec_dev, dtype=dtype)
+            pooled_all = o2[0].to(device=exec_dev, dtype=dtype)
+
+            h2_pos = h2_all[:max_chunks].reshape(1, max_chunks * 77, -1)
+            pos_pool = pooled_all[0:1]
+            pos_emb = torch.cat([h1_pos, h2_pos], dim=-1)
+
+            kwargs: Dict[str, Any] = {
+                "prompt_embeds": pos_emb,
+                "pooled_prompt_embeds": pos_pool,
+            }
+            if use_neg and h1_neg is not None:
+                h2_neg = h2_all[max_chunks:].reshape(1, max_chunks * 77, -1)
+                neg_pool = pooled_all[max_chunks : max_chunks + 1]
+                kwargs["negative_prompt_embeds"] = torch.cat([h1_neg, h2_neg], dim=-1)
+                kwargs["negative_pooled_prompt_embeds"] = neg_pool
+
+        ui_log(
+            f"Prompt longo codificado: {max(n1, n2)} tokens pos / {max(nn1, nn2)} tokens neg "
+            f"({max_chunks} blocos CLIP, limite {MAX_PROMPT_CHUNKS * 75} tokens)."
+        )
+        return kwargs
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            f"Falha ao codificar o prompt. Geração interrompida para evitar corte oculto. {exc}"
+        ) from exc
+
+
+# ---------- Utilitários de Imagem, Máscara e Rosto ----------
+def snap64(value: int, minimum: int = 512, maximum: int = 1536) -> int:
+    v = max(minimum, min(maximum, int(value)))
+    return max(minimum, (v // 64) * 64)
+
+
+def prepare_sdxl_image(img: Image.Image, max_side: int = 1024) -> Image.Image:
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    scale = min(max_side / max(w, h), 1.0)
+    if max(w, h) < 768:
+        scale = 1024 / max(w, h)
+    nw = snap64(int(w * scale), minimum=512, maximum=1344)
+    nh = snap64(int(h * scale), minimum=512, maximum=1344)
+    return rgb.resize((nw, nh), Image.LANCZOS)
+
+
+def extract_editor_image_and_mask(editor_val) -> Tuple[Optional[Image.Image], Optional[Image.Image]]:
+    if editor_val is None:
+        return None, None
+    if isinstance(editor_val, Image.Image):
+        return editor_val.convert("RGB"), None
+    if isinstance(editor_val, np.ndarray):
+        return Image.fromarray(editor_val).convert("RGB"), None
+    if not isinstance(editor_val, dict):
+        return None, None
+
+    bg = editor_val.get("background")
+    if bg is None:
+        bg = editor_val.get("composite")
+    if bg is None:
+        return None, None
+
+    if isinstance(bg, np.ndarray):
+        bg = Image.fromarray(bg)
+    bg_rgb = bg.convert("RGB")
+    w, h = bg_rgb.size
+
+    layers = editor_val.get("layers") or []
+    mask_arr = np.zeros((h, w), dtype=np.uint8)
+    for layer in layers:
+        if layer is None:
+            continue
+        layer_img = Image.fromarray(layer) if isinstance(layer, np.ndarray) else layer
+        layer_rgba = layer_img.convert("RGBA").resize((w, h), Image.NEAREST)
+        alpha = np.array(layer_rgba.split()[-1], dtype=np.uint8)
+        mask_arr = np.maximum(mask_arr, np.where(alpha > 10, 255, 0).astype(np.uint8))
+
+    if mask_arr.max() == 0:
+        return bg_rgb, None
+    return bg_rgb, Image.fromarray(mask_arr, mode="L")
+
+
+def detect_faces_boxes(pil_img: Image.Image) -> List[Tuple[int, int, int, int]]:
+    rgb = np.array(pil_img.convert("RGB"))
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    boxes = []
+    for xml_name in ("haarcascade_frontalface_alt2.xml", "haarcascade_frontalface_default.xml"):
+        xml_path = os.path.join(cv2.data.haarcascades, xml_name)
+        if not os.path.exists(xml_path):
+            continue
+        cascade = cv2.CascadeClassifier(xml_path)
+        found = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(36, 36))
+        for (x, y, w, h) in found:
+            boxes.append((int(x), int(y), int(w), int(h)))
+        if boxes:
+            break
+
+    boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
+    kept = []
+    for box in boxes:
+        bx, by, bw, bh = box
+        overlap = False
+        for kx, ky, kw, kh in kept:
+            ix1, iy1 = max(bx, kx), max(by, ky)
+            ix2, iy2 = min(bx + bw, kx + kw), min(by + bh, ky + kh)
+            if ix2 > ix1 and iy2 > iy1:
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                if inter / float(min(bw * bh, kw * kh)) > 0.35:
+                    overlap = True
+                    break
+        if not overlap:
+            kept.append(box)
+    return kept
+
+
+def auto_crop_reference_face(pil_img: Image.Image) -> Image.Image:
+    boxes = detect_faces_boxes(pil_img)
+    if not boxes:
+        return pil_img.convert("RGB")
+    x, y, w, h = boxes[0]
+    iw, ih = pil_img.size
+    pad = int(max(w, h) * 0.45)
+    x1 = max(0, x - pad)
+    y1 = max(0, y - pad)
+    x2 = min(iw, x + w + pad)
+    y2 = min(ih, y + h + pad)
+    return pil_img.convert("RGB").crop((x1, y1, x2, y2))
+
+
+def create_zone_mask(width: int, height: int, layout: str, zone: str) -> Image.Image:
+    mask = np.zeros((height, width), dtype=np.uint8)
+    if layout == "left_right":
+        if zone == "A":
+            mask[:, : int(width * 0.56)] = 255
+        else:
+            mask[:, int(width * 0.44) :] = 255
+    elif layout == "center_bg":
+        if zone == "A":
+            x1, x2 = int(width * 0.18), int(width * 0.82)
+            y1, y2 = int(height * 0.18), int(height * 0.96)
+            mask[y1:y2, x1:x2] = 255
+        else:
+            mask[:, :] = 255
+            x1, x2 = int(width * 0.25), int(width * 0.75)
+            y1, y2 = int(height * 0.25), int(height * 0.92)
+            mask[y1:y2, x1:x2] = 0
+    else:
+        if zone == "A":
+            mask[: int(height * 0.56), :] = 255
+        else:
+            mask[int(height * 0.44) :, :] = 255
+
+    pil_mask = Image.fromarray(mask, mode="L")
+    return pil_mask.filter(ImageFilter.GaussianBlur(radius=max(width, height) // 28))
+
+
+def composite_masked(
+    base_img: Image.Image, edited_img: Image.Image, mask_img: Image.Image, blur_px: int = 10
+) -> Image.Image:
+    mask_l = mask_img.convert("L").resize(base_img.size, Image.LANCZOS)
+    if blur_px > 0:
+        mask_l = mask_l.filter(ImageFilter.GaussianBlur(radius=blur_px))
+    return Image.composite(edited_img.resize(base_img.size, Image.LANCZOS), base_img, mask_l)

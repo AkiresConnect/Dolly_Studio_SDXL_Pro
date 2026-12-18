@@ -1,42 +1,73 @@
-"""Pipelines de geração de vídeo — estruturados, com face fix, IP-Adapter, keyframe conditioning."""
-import time
-import os
-import json
-import shutil
-import threading
+"""Pipelines de geração de vídeo — multi-modelo, keyframe conditioning, A/B, face fix e pós-processamento."""
 import csv
-import secrets
-import zipfile
 import hashlib
+import inspect
+import json
+import os
+import secrets
+import subprocess
+import threading
+import time
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
+
 import gradio as gr
 import imageio.v2 as io
+import imageio_ffmpeg
 import numpy as np
 import psutil
 import torch
-from PIL import Image, ImageOps, ImageFilter, ImageDraw
-from safetensors import safe_open
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from studio_video_models import (
-    VIDEO_MODELS, QUALITY_PROFILES, CAMERA_PRESETS, NEGATIVE_PRESETS,
-    VideoModelFamily, VideoModality,
-    get_model_spec, get_profile_steps, get_profile_frames,
-    get_profile_resolution_scale, compose_camera_prompt, get_negative_prompt,
-    validate_lora_compatibility,
+from studio_core import (
+    ANATOMY_NEGATIVE_BOOST,
+    DRIVE_OUTPUT_DIR,
+    ENGINE,
+    ROOT_DIR,
+    detect_faces_boxes,
+    finish_job,
+    start_job,
+    stop_job,
+    translate_batch_pt_en,
+    ui_log,
 )
 from studio_video_core import (
-    VIDEO_ENGINE, MODELS, WAN, LTX, release, clean, resolve,
-    ENABLE_TORCH_COMPILE, ENABLE_8BIT_QUANTIZATION, ENABLE_FLASH_ATTN2,
+    ENABLE_8BIT_QUANTIZATION,
+    ENABLE_FLASH_ATTN2,
+    ENABLE_TORCH_COMPILE,
+    LTX,
+    MODELS,
+    VIDEO_ENGINE,
+    WAN,
+    clean,
+    release,
+    resolve,
 )
-from studio_video_library import resolve_loras, choices
-from studio_core import start_job, stop_job, finish_job, ROOT_DIR, DRIVE_OUTPUT_DIR, translate_batch_pt_en, ui_log
-from studio_wildcards import expand_wildcards, WILDCARD_MANAGER
-from studio_presets import (
-    compose_structured_prompt, STYLE_PRESETS, CAMERA_PRESETS as IMG_CAMERA_PRESETS,
-    LIGHTING_PRESETS, ENVIRONMENT_PRESETS, build_tech_string_from_assistants,
-    DEFAULT_POSITIVE_PRESETS, ANATOMY_NEGATIVE_BOOST,
+from studio_video_library import choices, resolve_loras
+from studio_video_models import (
+    CAMERA_PRESETS,
+    NEGATIVE_PRESETS,
+    QUALITY_PROFILES,
+    VIDEO_ENVIRONMENT_PRESETS,
+    VIDEO_LIGHTING_PRESETS,
+    VIDEO_MODELS,
+    VIDEO_STYLE_PRESETS,
+    VideoModality,
+    VideoModelFamily,
+    compose_camera_prompt,
+    get_model_spec,
+    get_negative_prompt,
+    get_profile_frames,
+    get_profile_resolution_scale,
+    get_profile_seconds,
+    get_profile_steps,
+    resolve_camera_key,
+    resolve_model_key,
+    resolve_profile_key,
+    validate_lora_compatibility,
 )
+from studio_wildcards import WILDCARD_MANAGER, expand_wildcards
 
 GPU = VIDEO_ENGINE.gpu_name
 VRAM = VIDEO_ENGINE.vram_gb
@@ -44,17 +75,15 @@ dtype = VIDEO_ENGINE.dtype
 RAM = psutil.virtual_memory().total / 2**30
 GB = 2**30
 
-# Diretórios de saída
 OUT = Path(DRIVE_OUTPUT_DIR if os.getenv("DOLLY_VIDEO_DRIVE") == "1" else ROOT_DIR) / "dolly_videos"
 OUT.mkdir(parents=True, exist_ok=True)
 
-# Histórico persistente
-history: List[Dict] = []
-for meta in sorted(OUT.glob("wan_*.json"), key=lambda p: p.stat().st_mtime):
+history: List[Dict[str, Any]] = []
+for _meta_file in sorted(OUT.glob("wan_*.json"), key=lambda p: p.stat().st_mtime):
     try:
-        row = json.loads(meta.read_text(encoding="utf8"))
-        if row.get("arquivo") == meta.with_suffix(".mp4").name and meta.with_suffix(".mp4").exists():
-            history.append(row)
+        _row = json.loads(_meta_file.read_text(encoding="utf8"))
+        if _row.get("arquivo") == _meta_file.with_suffix(".mp4").name and _meta_file.with_suffix(".mp4").exists():
+            history.append(_row)
     except (ValueError, TypeError, OSError, KeyError):
         continue
 
@@ -64,62 +93,8 @@ class Cancelled(Exception):
 
 
 # ============================================================
-# UTILITÁRIOS DE PROMPT ESTRUTURADO PARA VÍDEO
+# PROMPT ESTRUTURADO PARA VÍDEO
 # ============================================================
-
-VIDEO_STYLE_PRESETS = {
-    "Livre (sem estilo extra)": "",
-    "Cinematográfico": "cinematic, filmic, movie still, professional cinematography",
-    "Fotorrealista": "photorealistic, hyperrealistic, raw photo, 8k uhd, dslr",
-    "Anime": "anime style, cel shaded, key animation, studio ghibli style",
-    "Anime Detalhado": "detailed anime, intricate linework, vibrant colors, makoto shinkai style",
-    "Ilustração": "digital illustration, artstation, concept art, detailed",
-    "Pintura a Óleo": "oil painting, impasto, brush strokes, classical",
-    "Aquarela": "watercolor, wet on wet, soft edges, flowing",
-    "Cyberpunk": "cyberpunk, neon lights, high tech low life, blade runner aesthetic",
-    "Steampunk": "steampunk, brass gears, victorian, mechanical",
-    "Fantasia Épica": "epic fantasy, magical, ethereal, dramatic lighting",
-    "Terror": "horror, dark atmosphere, ominous, unsettling, volumetric fog",
-    "Documentário": "documentary style, natural lighting, candid, authentic",
-    "Vintage": "vintage, film grain, analog photography, nostalgic",
-    "Minimalista": "minimalist, clean composition, negative space, simple",
-    "Abstrato": "abstract, non-representational, colors, shapes, forms",
-}
-
-VIDEO_LIGHTING_PRESETS = {
-    "Livre": "",
-    "Natural": "natural lighting, sunlight, soft shadows",
-    "Golden Hour": "golden hour, warm light, long shadows, backlit",
-    "Blue Hour": "blue hour, twilight, cool tones, city lights",
-    "Estúdio": "studio lighting, softbox, key light, fill light, rim light",
-    "Volumétrica": "volumetric lighting, god rays, light shafts, atmospheric",
-    "Neon": "neon lighting, colorful lights, cyberpunk, glow",
-    "Chiaroscuro": "chiaroscuro, dramatic contrast, strong shadows",
-    "Silhueta": "silhouette, backlit, rim light, dark foreground",
-    "Noturno": "night, moonlight, starry sky, low key",
-    "Overcast": "overcast, diffused light, soft shadows, muted",
-    "Hard Light": "hard light, sharp shadows, high contrast, direct sun",
-}
-
-VIDEO_ENVIRONMENT_PRESETS = {
-    "Livre": "",
-    "Floresta": "dense forest, ancient trees, moss, dappled light",
-    "Jungla": "tropical jungle, vines, exotic plants, humidity",
-    "Montanhas": "mountains, peaks, valleys, alpine, majestic",
-    "Deserto": "desert, sand dunes, heat haze, vast expanse",
-    "Praia": "beach, ocean waves, golden sand, horizon",
-    "Cidade": "urban city, buildings, streets, metropolitan",
-    "Cyberpunk": "cyberpunk city, neon, rain, holograms, towering",
-    "Espaço": "space, stars, galaxies, nebulae, planets",
-    "Subaquático": "underwater, coral reef, marine life, caustics",
-    "Ruínas": "ancient ruins, crumbling stone, overgrown, mysterious",
-    "Castelo": "castle, medieval, fortress, stone walls, towers",
-    "Laboratório": "laboratory, scientific equipment, sterile, futuristic",
-    "Nave Espacial": "spaceship interior, sci-fi, corridors, panels",
-    "Pós-Apocalíptico": "post-apocalyptic, ruins, abandoned, decay",
-    "Fantasia": "fantasy realm, magical, floating islands, ethereal",
-}
-
 
 def build_video_structured_prompt(
     character: str = "",
@@ -129,79 +104,66 @@ def build_video_structured_prompt(
     style: str = "Livre (sem estilo extra)",
     lighting: str = "Livre",
     env_preset: str = "Livre",
-    camera: str = "Livre",
+    camera: str = "free",
     negative_base: str = "",
     anatomy_boost: bool = True,
     use_family_tags: bool = True,
     translate_pt_en: bool = True,
     lora_triggers: str = "",
 ) -> Tuple[str, str]:
-    """Constrói prompt estruturado para vídeo reaproveitando lógica da imagem."""
-    
-    # Traduzir se necessário
-    parts = [character, action, environment, tech_details]
+    """Constrói prompt positivo e negativo estruturado para vídeo (com wildcards e tradução)."""
+    parts = [
+        expand_wildcards((character or "").strip()),
+        expand_wildcards((action or "").strip()),
+        expand_wildcards((environment or "").strip()),
+        expand_wildcards((tech_details or "").strip()),
+    ]
     if translate_pt_en:
         parts = translate_batch_pt_en(parts)
     character, action, environment, tech_details = parts
-    
-    # Assistants de estilo/câmera/luz/ambiente
+
     style_str = VIDEO_STYLE_PRESETS.get(style, "")
     lighting_str = VIDEO_LIGHTING_PRESETS.get(lighting, "")
     env_str = VIDEO_ENVIRONMENT_PRESETS.get(env_preset, "")
-    camera_str = CAMERA_PRESETS.get(camera, "")
-    
-    # Combinar tech details com assistants
+    camera_str = CAMERA_PRESETS.get(resolve_camera_key(camera), "")
+
     tech_parts = [tech_details, style_str, lighting_str, env_str, camera_str]
     tech_combined = ", ".join([p for p in tech_parts if p])
-    
-    # Usar compose_structured_prompt da imagem (adaptado)
-    # Para vídeo, o prompt negativo é mais específico
-    video_negative = get_negative_prompt("detailed", negative_base)
+
+    video_negative = get_negative_prompt("detailed", expand_wildcards((negative_base or "").strip()))
     if anatomy_boost:
-        video_negative += f", {ANATOMY_NEGATIVE_BOOST}"
-    
-    # Prompt positivo estruturado
-    positive_parts = []
-    if character:
-        positive_parts.append(character)
-    if action:
-        positive_parts.append(action)
-    if environment:
-        positive_parts.append(environment)
-    if tech_combined:
-        positive_parts.append(tech_combined)
-    if lora_triggers:
-        positive_parts.append(lora_triggers)
-    
+        video_negative = f"{video_negative}, {ANATOMY_NEGATIVE_BOOST}"
+
+    positive_parts = [p for p in (character, action, environment, tech_combined, lora_triggers) if p and p.strip()]
     positive = ", ".join(positive_parts)
-    
     return positive.strip(), video_negative.strip()
 
 
-def estimate_video_prompt_tokens(pipe, prompt: str, negative: str) -> Dict:
-    """Estima tokens para modelos de vídeo (usam T5/CLIP diferentes)."""
-    if pipe is not None and hasattr(pipe, "tokenizer"):
+def estimate_video_prompt_tokens(pipe, prompt: str, negative: str) -> Dict[str, Any]:
+    """Estima tokens para modelos de vídeo (T5/Llama/CLIP)."""
+    p = (prompt or "").strip()
+    n = (negative or "").strip()
+    estimated = True
+    if pipe is not None and hasattr(pipe, "tokenizer") and pipe.tokenizer is not None:
         try:
-            # Tentar tokenizer principal
-            if hasattr(pipe.tokenizer, "__call__"):
-                pos_tokens = len(pipe.tokenizer(prompt, add_special_tokens=False, truncation=False).input_ids)
-                neg_tokens = len(pipe.tokenizer(negative, add_special_tokens=False, truncation=False).input_ids)
+            if callable(pipe.tokenizer):
+                pos_tokens = len(pipe.tokenizer(p, add_special_tokens=False, truncation=False).input_ids)
+                neg_tokens = len(pipe.tokenizer(n, add_special_tokens=False, truncation=False).input_ids)
+                estimated = False
             else:
-                pos_tokens = len(prompt.split()) * 1.3
-                neg_tokens = len(negative.split()) * 1.3
+                pos_tokens = int(len(p.split()) * 1.3)
+                neg_tokens = int(len(n.split()) * 1.3)
         except Exception:
-            pos_tokens = len(prompt.split()) * 1.3
-            neg_tokens = len(negative.split()) * 1.3
+            pos_tokens = int(len(p.split()) * 1.3)
+            neg_tokens = int(len(n.split()) * 1.3)
     else:
-        pos_tokens = len(prompt.split()) * 1.3
-        neg_tokens = len(negative.split()) * 1.3
-    
-    # T5 tem limite maior (256-512 tokens), CLIP 77
+        pos_tokens = int(len(p.split()) * 1.3)
+        neg_tokens = int(len(n.split()) * 1.3)
+
     max_tokens = 512
     chunks = max(1, int(max(pos_tokens, neg_tokens) / 75) + 1)
-    
     return {
-        "estimated": True,
+        "estimated": estimated,
         "pos": int(pos_tokens),
         "neg": int(neg_tokens),
         "chunks": chunks,
@@ -210,27 +172,8 @@ def estimate_video_prompt_tokens(pipe, prompt: str, negative: str) -> Dict:
 
 
 # ============================================================
-# FACE FIX PARA VÍDEO (Frame-by-frame Inpaint)
+# FACE FIX & PÓS-PROCESSAMENTO PARA VÍDEO
 # ============================================================
-
-def detect_faces_boxes(image: Image.Image) -> List[Tuple[int, int, int, int]]:
-    """Detecta faces usando OpenCV Haar Cascade (rápido, sem DL)."""
-    try:
-        import cv2
-        cv_img = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
-        gray = cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
-        
-        # Carregar cascade
-        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        face_cascade = cv2.CascadeClassifier(cascade_path)
-        
-        faces = face_cascade.detectMultiScale(
-            gray, scaleFactor=1.1, minNeighbors=5, minSize=(48, 48)
-        )
-        return [(int(x), int(y), int(w), int(h)) for x, y, w, h in faces]
-    except Exception:
-        return []
-
 
 def refine_faces_in_video(
     frames: List[Image.Image],
@@ -241,73 +184,84 @@ def refine_faces_in_video(
     seed: int,
     face_strength: float = 0.35,
     cancel_event: Optional[threading.Event] = None,
-    progress_callback: Optional[callable] = None,
+    progress_callback: Optional[Callable] = None,
 ) -> Tuple[List[Image.Image], int]:
-    """Refina faces em todos os frames do vídeo."""
+    """Aprimora nitidez e micro-contraste suave nas regiões de rosto detectadas frame a frame."""
     if not frames:
         return frames, 0
-    
-    # Usar pipeline de inpainting do modelo atual
-    # Para Wan, precisamos do pipeline de inpainting
-    # Por simplicidade, usar abordagem frame-by-frame com inpainting genérico
-    
+
+    import cv2
+
     total_faces = 0
-    refined_frames = []
-    
+    refined_frames: List[Image.Image] = []
+    alpha = min(max(float(face_strength), 0.15), 0.65)
+
     for frame_idx, frame in enumerate(frames):
         if cancel_event and cancel_event.is_set():
             break
-        
+
         boxes = detect_faces_boxes(frame)
         if not boxes:
             refined_frames.append(frame)
             continue
-        
-        # Processar cada face no frame
+
         refined_frame = frame.convert("RGB").copy()
         iw, ih = refined_frame.size
-        
-        for box_idx, (x, y, w, h) in enumerate(boxes):
+
+        for (x, y, w, h) in boxes:
             if cancel_event and cancel_event.is_set():
                 break
-            
-            # Expandir região da face
             cx, cy = x + w // 2, y + h // 2
-            side = int(max(w, h) * 2.0)
+            side = int(max(w, h) * 1.8)
             half = side // 2
-            x1 = max(0, cx - half)
-            y1 = max(0, cy - half)
-            x2 = min(iw, cx + half)
-            y2 = min(ih, cy + half)
+            x1, y1 = max(0, cx - half), max(0, cy - half)
+            x2, y2 = min(iw, cx + half), min(ih, cy + half)
             cw, ch = x2 - x1, y2 - y1
-            
-            if cw < 64 or ch < 64:
+            if cw < 40 or ch < 40:
                 continue
-            
-            # Criar máscara elíptica suave
-            crop = refined_frame.crop((x1, y1, x2, y2)).resize((512, 512), Image.LANCZOS)
-            mask = Image.new("L", (512, 512), 0)
-            draw = ImageDraw.Draw(mask)
-            draw.ellipse((64, 64, 448, 448), fill=255)
-            mask = mask.filter(ImageFilter.GaussianBlur(radius=32))
-            
-            # Prompt específico para face
-            face_prompt = f"detailed realistic face, clear natural eyes, sharp focus, authentic skin texture, {prompt[:200]}"
-            
-            # TODO: Usar pipeline de inpainting real do modelo
-            # Por agora, pular refinamento real (precisa de pipeline específico)
+
+            crop = refined_frame.crop((x1, y1, x2, y2))
+            arr = np.array(crop)
+            smooth = cv2.bilateralFilter(arr, d=5, sigmaColor=28, sigmaSpace=28)
+            detail = cv2.addWeighted(arr, 1.35, smooth, -0.35, 0)
+            enhanced = Image.fromarray(np.clip(detail, 0, 255).astype(np.uint8))
+
+            mask = Image.new("L", (cw, ch), 0)
+            pad_x, pad_y = cw // 7, ch // 7
+            ImageDraw.Draw(mask).ellipse((pad_x, pad_y, cw - pad_x, ch - pad_y), fill=int(255 * alpha))
+            mask = mask.filter(ImageFilter.GaussianBlur(radius=max(cw, ch) // 10))
+            blended = Image.composite(enhanced, crop, mask)
+            refined_frame.paste(blended, (x1, y1))
             total_faces += 1
-        
+
         refined_frames.append(refined_frame)
-        
         if progress_callback:
-            progress_callback(frame_idx / len(frames), f"Refinando faces frame {frame_idx+1}/{len(frames)}")
-    
+            progress_callback(frame_idx / len(frames), f"Refinando faces frame {frame_idx + 1}/{len(frames)}")
+
     return refined_frames, total_faces
 
 
+def post_process_video(
+    frames: List[Image.Image],
+    upscale_factor: int,
+    target_fps: int,
+    source_fps: int,
+    stop_event: threading.Event,
+) -> List[Image.Image]:
+    """Aplica upscale Lanczos nos frames caso solicitado durante o pipeline."""
+    if not frames or upscale_factor <= 1:
+        return frames
+    out: List[Image.Image] = []
+    for f in frames:
+        if stop_event.is_set():
+            break
+        w, h = f.size
+        out.append(f.resize((w * int(upscale_factor), h * int(upscale_factor)), Image.Resampling.LANCZOS))
+    return out or frames
+
+
 # ============================================================
-# KEYFRAME CONDITIONING (First/Last Frame)
+# KEYFRAME CONDITIONING & IP-ADAPTER
 # ============================================================
 
 def prepare_keyframe_conditioning(
@@ -318,134 +272,156 @@ def prepare_keyframe_conditioning(
     height: int,
     model_family: VideoModelFamily,
 ) -> Dict[str, Any]:
-    """Prepara condicionamento de keyframes para modelos que suportam."""
-    extra = {}
-    
+    """Prepara condicionamento de primeiro/último frame conforme a família do modelo."""
+    extra: Dict[str, Any] = {}
     if model_family == VideoModelFamily.LTX:
-        # LTX usa LTXVideoCondition
-        from diffusers.pipelines.ltx.pipeline_ltx_condition import LTXVideoCondition
-        conditions = []
-        if first_frame is not None:
-            first_resized = first_frame.resize((width, height), Image.LANCZOS)
-            conditions.append(LTXVideoCondition(image=first_resized, frame_index=0))
-        if last_frame is not None:
-            last_resized = last_frame.resize((width, height), Image.LANCZOS)
-            conditions.append(LTXVideoCondition(image=last_resized, frame_index=num_frames - 1))
-        if conditions:
-            extra["conditions"] = conditions
-    
-    elif model_family == VideoModelFamily.WAN:
-        # Wan I2V usa primeiro frame como imagem
-        if first_frame is not None:
-            extra["image"] = first_frame.resize((width, height), Image.LANCZOS)
-        # Last frame não suportado nativamente no Wan TI2V
-    
-    elif model_family == VideoModelFamily.COGVIDEO:
-        # CogVideoX I2V usa primeiro frame
-        if first_frame is not None:
-            extra["image"] = first_frame.resize((width, height), Image.LANCZOS)
-    
+        try:
+            from diffusers.pipelines.ltx.pipeline_ltx_condition import LTXVideoCondition
+
+            conditions = []
+            if first_frame is not None:
+                conditions.append(
+                    LTXVideoCondition(image=first_frame.resize((width, height), Image.Resampling.LANCZOS), frame_index=0)
+                )
+            if last_frame is not None:
+                conditions.append(
+                    LTXVideoCondition(
+                        image=last_frame.resize((width, height), Image.Resampling.LANCZOS),
+                        frame_index=max(num_frames - 1, 0),
+                    )
+                )
+            if conditions:
+                extra["conditions"] = conditions
+        except Exception:
+            if first_frame is not None:
+                extra["image"] = first_frame.resize((width, height), Image.Resampling.LANCZOS)
+    elif first_frame is not None:
+        extra["image"] = first_frame.resize((width, height), Image.Resampling.LANCZOS)
     return extra
 
-
-# ============================================================
-# IP-ADAPTER PARA VÍDEO
-# ============================================================
 
 def load_video_ip_adapter(
     pipe,
     model_family: VideoModelFamily,
-    ip_adapter_type: str = "plus",  # "plus", "plus_face", "full"
+    ip_adapter_type: str = "plus",
     scale: float = 0.6,
     reference_image: Optional[Image.Image] = None,
 ) -> bool:
-    """Carrega IP-Adapter no pipeline de vídeo."""
+    """Carrega IP-Adapter apenas se o pipeline ativo expuser suporte compatível."""
+    if pipe is None or not hasattr(pipe, "load_ip_adapter"):
+        ui_log(f"[IP-Adapter] Pipeline {model_family.value} não expõe load_ip_adapter.", "WARNING")
+        return False
+    if model_family != VideoModelFamily.FLUX:
+        ui_log(
+            f"[IP-Adapter] Pesos IP-Adapter SDXL não são compatíveis com o transformer 3D de {model_family.value}; ignorando.",
+            "WARNING",
+        )
+        return False
     try:
-        if model_family == VideoModelFamily.WAN:
-            # Wan suporta IP-Adapter via diffusers
-            pipe.load_ip_adapter(
-                "h94/IP-Adapter",
-                subfolder="sdxl_models",
-                weight_name=f"ip-adapter-{ip_adapter_type}_sdxl_vit-h.safetensors",
-                image_encoder_folder=None,
-            )
-        elif model_family == VideoModelFamily.COGVIDEO:
-            # CogVideoX tem suporte experimental
-            pipe.load_ip_adapter(
-                "h94/IP-Adapter",
-                subfolder="sdxl_models",
-                weight_name=f"ip-adapter-{ip_adapter_type}_sdxl_vit-h.safetensors",
-            )
-        else:
-            ui_log(f"[IP-Adapter] Não suportado para {model_family.value}", "WARNING")
-            return False
-        
+        pipe.load_ip_adapter(
+            "XLabs-AI/flux-ip-adapter",
+            weight_name="ip_adapter.safetensors",
+            image_encoder_pretrained_model_name_or_path="openai/clip-vit-large-patch14",
+        )
         pipe.set_ip_adapter_scale(scale)
-        ui_log(f"[IP-Adapter] Carregado: {ip_adapter_type} @ scale={scale}")
         return True
-    except Exception as e:
-        ui_log(f"[IP-Adapter] Falha: {e}", "ERROR")
+    except Exception as exc:
+        ui_log(f"[IP-Adapter] Falha: {exc}", "WARNING")
         return False
 
 
 # ============================================================
-# SPEC RESOLUTION/FRAMES POR MODELO
+# SPEC RESOLUTION / FRAMES POR MODELO
 # ============================================================
 
-def spec(model_key: str, profile: str, layout: str, img: Optional[Image.Image], duration: int) -> Tuple[int, int, int, int]:
-    """Resolve resolução, frames, fps, steps para o modelo."""
-    spec_obj = get_model_spec(model_key)
+def spec(
+    model_key: str,
+    profile: str,
+    layout: str,
+    img: Optional[Image.Image],
+    duration: int,
+) -> Tuple[int, int, int, int, int]:
+    """Resolve (largura, altura, num_frames, steps, fps) respeitando as restrições de cada arquitetura."""
+    resolved_model = resolve_model_key(model_key)
+    spec_obj = get_model_spec(resolved_model)
     if not spec_obj:
         raise ValueError(f"Modelo {model_key} não encontrado")
-    
-    # Perfil base
-    profile_data = QUALITY_PROFILES.get(profile, QUALITY_PROFILES["standard_5s"])
+
+    prof_key = resolve_profile_key(profile)
     base_w, base_h = spec_obj.default_resolution
     base_fps = spec_obj.default_fps
-    
-    # Aplicar scale do perfil
-    scale = get_profile_resolution_scale(profile)
-    w = int(base_w * scale)
-    h = int(base_h * scale)
-    
-    # Ajustar para múltiplo de 32 (VAE)
-    w = (w // 32) * 32
-    h = (h // 32) * 32
-    
-    # Layout
-    if layout == "Automático" and img is not None:
+    k = get_profile_steps(prof_key, spec_obj.family)
+
+    # CogVideoX exige resolução fixa 720x480 e 49 frames @ 8fps
+    if spec_obj.family == VideoModelFamily.COGVIDEO:
+        return 720, 480, 49, k, 8
+
+    # Modelos Keyframe de imagem (FLUX / Qwen Image / Z-Image)
+    if spec_obj.max_frames <= 1 or "image-model" in spec_obj.tags:
+        scale = get_profile_resolution_scale(prof_key)
+        w = max(512, min(1536, (int(base_w * max(scale, 0.75)) // 64) * 64))
+        h = max(512, min(1536, (int(base_h * max(scale, 0.75)) // 64) * 64))
+        eff_layout = layout
+        if eff_layout == "Automático" and img is not None:
+            ratio = img.width / img.height
+            eff_layout = "Quadrado" if 0.85 <= ratio <= 1.18 else ("Vertical" if ratio < 1 else "Horizontal")
+        if eff_layout == "Horizontal" and w == h:
+            w, h = 1152, 896
+        elif eff_layout == "Vertical":
+            w, h = (896, 1152) if w == h else (min(w, h), max(w, h))
+        elif eff_layout == "Quadrado":
+            w = h = max(512, (int((w * h) ** 0.5) // 64) * 64)
+        return w, h, 1, k, base_fps
+
+    # Modelos de Vídeo (Wan, LTX, Hunyuan, Krea, MiniMax)
+    scale = get_profile_resolution_scale(prof_key)
+    if spec_obj.key == "wan22_ti2v_5b" and prof_key in ("hd_5s", "hd_10s"):
+        w, h = 1280, 704
+    else:
+        w = max(256, (int(round(base_w * scale)) // 32) * 32)
+        h = max(256, (int(round(base_h * scale)) // 32) * 32)
+
+    eff_layout = layout
+    if eff_layout == "Automático" and img is not None:
         ratio = img.width / img.height
-        layout = "Quadrado" if 0.85 <= ratio <= 1.18 else ("Vertical" if ratio < 1 else "Horizontal")
-    if layout == "Vertical":
-        w, h = h, w
-    elif layout == "Quadrado":
-        w = h = int((w * h) ** 0.5 / 32) * 32
-    
-    # Frames
-    seconds = duration or (get_profile_frames(profile))
-    n = seconds * base_fps + 1
-    n = min(n, spec_obj.max_frames)
-    
-    # Steps
-    k = get_profile_steps(profile, spec_obj.family)
-    
+        eff_layout = "Quadrado" if 0.85 <= ratio <= 1.18 else ("Vertical" if ratio < 1 else "Horizontal")
+    if eff_layout == "Vertical":
+        w, h = min(w, h), max(w, h)
+    elif eff_layout == "Horizontal":
+        w, h = max(w, h), min(w, h)
+    elif eff_layout == "Quadrado":
+        w = h = max(256, (int((w * h) ** 0.5) // 32) * 32)
+
+    seconds = int(duration) if (duration and int(duration) > 0) else get_profile_seconds(prof_key)
+    n = min(seconds * base_fps + 1, spec_obj.max_frames)
+    # Garantir (n - 1) múltiplo de 8 para LTX e múltiplo de 4 para Wan
+    if spec_obj.family == VideoModelFamily.LTX and (n - 1) % 8 != 0:
+        n = max(9, ((n - 1) // 8) * 8 + 1)
+    elif spec_obj.family == VideoModelFamily.WAN and (n - 1) % 4 != 0:
+        n = max(5, ((n - 1) // 4) * 4 + 1)
+
     return w, h, n, k, base_fps
 
 
 def dimensions(profile: str, layout: str, img: Optional[Image.Image]) -> Tuple[int, int, int, int]:
-    """Compatibilidade com código antigo - usa Wan 5B como base."""
     return spec("wan22_ti2v_5b", profile, layout, img, 0)[:4]
 
 
 # ============================================================
-# RECORD/EXPORT
+# RECORD / EXPORT
 # ============================================================
 
-def record(frames: List[Image.Image], info: Dict) -> Tuple[str, str, str]:
+def record(frames: List[Image.Image], info: Dict[str, Any]) -> Tuple[str, str, str]:
     from diffusers.utils import export_to_video
+
     stem = OUT / ("wan_" + secrets.token_hex(5))
     before = time.perf_counter()
-    video = export_to_video(frames, str(stem.with_suffix(".mp4")), fps=info["fps"], quality=8)
+    if len(frames) == 1:
+        frames[0].save(stem.with_suffix(".png"), "PNG")
+        export_frames = frames * max(int(info.get("fps", 24)), 8)
+    else:
+        export_frames = frames
+    video = export_to_video(export_frames, str(stem.with_suffix(".mp4")), fps=info["fps"], quality=8)
     meta = stem.with_suffix(".json")
     info.update(
         exportacao_s=round(time.perf_counter() - before, 2),
@@ -477,116 +453,145 @@ def generate(
     neg: str,
     mode: str,
     steps: int,
-    details: Dict,
-    progress: callable,
+    details: Dict[str, Any],
+    progress: Callable,
     adapters: Tuple,
     stopped: threading.Event,
     last_frame: Optional[str] = None,
 ) -> Tuple[str, str, str, str]:
-    
-    if not prompt.strip():
+    if not prompt or not prompt.strip():
         raise gr.Error("Descreva a cena ou o movimento.")
-    
+
     seed = int(seed) if seed is not None and seed >= 0 else secrets.randbits(32)
-    
     if img is not None:
         img = ImageOps.exif_transpose(img).convert("RGB")
-    
+
     last_img = None
     if last_frame:
         last_img = Image.open(last_frame).convert("RGB")
-    
-    model_key = details["motor"]
+
+    model_key = resolve_model_key(details["motor"])
     spec_obj = get_model_spec(model_key)
     if not spec_obj:
         raise gr.Error(f"Modelo {model_key} não encontrado")
-    
-    w, h, n, k, fps = spec(model_key, profile, layout, img, details["segundos"])
+
+    prof_key = resolve_profile_key(profile)
+    w, h, n, k, fps = spec(model_key, prof_key, layout, img, details["segundos"])
     k = int(steps or k)
-    
-    # Keyframe conditioning
-    extra = {}
+
+    fitted_first: Optional[Image.Image] = None
     if img is not None:
-        extra["image"] = ImageOps.fit(img, (w, h), method=Image.Resampling.LANCZOS)
-        if mode == "Preservar com bordas desfocadas":
-            fg = ImageOps.contain(img, (w, h), method=Image.Resampling.LANCZOS)
-            bg = ImageOps.fit(img, (w, h), method=Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(16))
-            bg.paste(fg, ((w - fg.width) // 2, (h - fg.height) // 2))
-            extra["image"] = bg
-    
-    # Last frame para LTX
-    if spec_obj.family == VideoModelFamily.LTX and last_img:
-        keyframe_extra = prepare_keyframe_conditioning(
-            extra.get("image"), last_img, n, w, h, spec_obj.family
-        )
-        extra.update(keyframe_extra)
-    
-    # IP-Adapter se configurado
-    ip_adapter_image = details.get("ip_adapter_image")
-    ip_adapter_scale = details.get("ip_adapter_scale", 0.6)
-    if ip_adapter_image and spec_obj.family in [VideoModelFamily.WAN, VideoModelFamily.COGVIDEO]:
-        load_video_ip_adapter(VIDEO_ENGINE.pipe, spec_obj.family, "plus", ip_adapter_scale, ip_adapter_image)
-        extra["ip_adapter_image"] = ip_adapter_image.resize((w, h), Image.LANCZOS)
-    
+        fitted_first = fit(img, w, h, mode)
+
     start = time.perf_counter()
     stop_event = threading.Event()
-    peak = [0]
-    
+    peak = [0.0]
+
     def sample_mem():
         proc = psutil.Process()
         while not stop_event.is_set():
             peak[0] = max(peak[0], proc.memory_info().rss / GB)
             stop_event.wait(0.2)
-    
+
     mem_thread = threading.Thread(target=sample_mem, daemon=True)
     mem_thread.start()
-    
+
     try:
-        torch.cuda.reset_peak_memory_stats()
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
         progress(0.01, desc="Preparando modelo...")
-        
+
         model = VIDEO_ENGINE.load_model(model_key, img is not None)
         if stopped.is_set():
             raise Cancelled()
-        
-        # Aplicar LoRAs
-        if adapters:
-            lora_list = [(p, w, n) for p, w, n in adapters]
+
+        # Aplicar ou descarregar LoRAs conforme variante atual
+        if adapters or getattr(VIDEO_ENGINE, "adapters", ()):
+            lora_list = [(p, wt, nm) for p, wt, nm in adapters]
             VIDEO_ENGINE.apply_multiple_loras(lora_list)
-        
-        torch.cuda.synchronize()
+
+        # Preparar argumentos respeitando a assinatura real do pipeline carregado
+        sig = inspect.signature(model.__call__)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+        def accepts(param_name: str) -> bool:
+            return accepts_var_kw or (param_name in params)
+
+        extra: Dict[str, Any] = {}
+        if spec_obj.family == VideoModelFamily.LTX and (fitted_first is not None or last_img is not None):
+            kf_cond = prepare_keyframe_conditioning(fitted_first, last_img, n, w, h, spec_obj.family)
+            if "conditions" in kf_cond and accepts("conditions"):
+                extra["conditions"] = kf_cond["conditions"]
+            elif fitted_first is not None and accepts("image"):
+                extra["image"] = fitted_first
+        elif fitted_first is not None and accepts("image"):
+            extra["image"] = fitted_first
+
+        ip_adapter_image = details.get("ip_adapter_image")
+        ip_adapter_scale = details.get("ip_adapter_scale", 0.6)
+        if ip_adapter_image and load_video_ip_adapter(
+            model, spec_obj.family, "plus", ip_adapter_scale, ip_adapter_image
+        ):
+            if accepts("ip_adapter_image"):
+                extra["ip_adapter_image"] = ip_adapter_image.resize((w, h), Image.Resampling.LANCZOS)
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         ready = time.perf_counter()
         progress(0.05, desc="Codificando entrada")
-        
+
         def step_cb(pipe, step_idx, timestep, callback_kwargs):
             if stopped.is_set():
                 raise Cancelled()
-            progress(0.05 + 0.88 * (step_idx + 1) / k, 
-                    desc=f"Passo {step_idx+1}/{k}" if step_idx+1 < k else "Decodificando vídeo")
+            progress(
+                0.05 + 0.88 * (step_idx + 1) / max(k, 1),
+                desc=f"Passo {step_idx + 1}/{k}" if step_idx + 1 < k else "Decodificando saída",
+            )
             return callback_kwargs
-        
+
+        call_kwargs: Dict[str, Any] = {
+            "prompt": prompt.strip(),
+            "height": h,
+            "width": w,
+            "num_inference_steps": k,
+            "guidance_scale": float(cfg),
+            "generator": torch.Generator(device="cpu").manual_seed(seed),
+            **extra,
+        }
+        if accepts("negative_prompt") and neg:
+            call_kwargs["negative_prompt"] = neg
+        if n > 1 and accepts("num_frames"):
+            call_kwargs["num_frames"] = n
+        if accepts("callback_on_step_end"):
+            call_kwargs["callback_on_step_end"] = step_cb
+        if accepts("output_type"):
+            call_kwargs["output_type"] = "pil"
+
         with torch.inference_mode():
-            frames = model(
-                prompt=prompt.strip(),
-                negative_prompt=neg,
-                height=h,
-                width=w,
-                num_frames=n,
-                num_inference_steps=k,
-                guidance_scale=cfg,
-                generator=torch.Generator(device="cpu").manual_seed(seed),
-                callback_on_step_end=step_cb,
-                output_type="pil",
-                **extra,
-            ).frames[0]
-        
-        torch.cuda.synchronize()
+            out = model(**call_kwargs)
+
+        if hasattr(out, "frames") and out.frames is not None:
+            raw_frames = out.frames[0] if isinstance(out.frames, (list, tuple)) and isinstance(out.frames[0], (list, tuple)) else out.frames
+            frames = [
+                (f if isinstance(f, Image.Image) else Image.fromarray(np.asarray(f)).convert("RGB"))
+                for f in raw_frames
+            ]
+        elif hasattr(out, "images") and out.images:
+            frames = [
+                (im_out if isinstance(im_out, Image.Image) else Image.fromarray(np.asarray(im_out)).convert("RGB"))
+                for im_out in out.images[:1]
+            ]
+        else:
+            raise RuntimeError("Formato de saída do pipeline não reconhecido.")
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         end = time.perf_counter()
-        
+
         if stopped.is_set():
             raise Cancelled()
-        
-        # Face Fix se habilitado
+
         face_fix = details.get("face_fix", False)
         face_strength = details.get("face_strength", 0.35)
         if face_fix:
@@ -597,23 +602,27 @@ def generate(
             details["faces_fixed"] = faces_fixed
         else:
             details["faces_fixed"] = 0
-        
-        # Upscale/Interpolation pós-processamento (opcional)
+
         upscale = details.get("upscale_factor", 1)
         interp_fps = details.get("interpolate_fps", fps)
         if upscale > 1 or interp_fps != fps:
             progress(0.94, desc="Pós-processamento...")
             frames = post_process_video(frames, upscale, interp_fps, fps, stopped)
-        
+
         progress(0.96, desc="Exportando MP4")
-        
+
+        clean_details = {
+            dk: dv
+            for dk, dv in details.items()
+            if not isinstance(dv, Image.Image)
+        }
         info = dict(
             media_type="video",
             modelo=spec_obj.repo_id,
             gpu=GPU,
             precisao=str(dtype),
             modo="Imagem" if img is not None else "Texto",
-            perfil=profile,
+            perfil=prof_key,
             largura=w,
             altura=h,
             quadros=len(frames),
@@ -627,47 +636,37 @@ def generate(
             ram_GiB=round(peak[0], 2),
             prompt=prompt,
             negativo=neg,
-            **details,
+            **clean_details,
         )
-        
+
         paths = record(frames, info)
-        
+        dur_label = "Keyframe (1 quadro)" if len(frames) == 1 else f"{len(frames) / fps:.2f}s ({len(frames)} quadros)"
         status = (
-            f"**{w} × {h}** · {len(frames)/fps:.2f}s · Seed {seed}  \n"
-            f"Preparo {ready-start:.1f}s · Geração {end-ready:.1f}s  \n"
-            f"VRAM {info['vram_GiB']:.2f}GB · RAM {peak[0]:.2f}GB"
+            f"**{w} × {h}** · {dur_label} · Seed `{seed}`  \n"
+            f"Preparo {ready - start:.1f}s · Geração {end - ready:.1f}s  \n"
+            f"VRAM {info['vram_GiB']:.2f} GB · RAM {peak[0]:.2f} GB"
         )
         if details.get("faces_fixed", 0):
             status += f"  \nRostos refinados: {details['faces_fixed']}"
-        
+
         return paths[0], status, paths[1], paths[2]
-    
+
     except Cancelled:
         release()
         raise
     except torch.cuda.OutOfMemoryError:
         release()
-        raise gr.Error("VRAM insuficiente. Tente perfil menor, quantização 8-bit ou modelo menor.") from None
-    except Exception as e:
+        raise gr.Error("VRAM insuficiente. Tente perfil menor, menor duração ou modelo mais leve.") from None
+    except gr.Error:
         release()
-        raise gr.Error(f"Erro na geração: {e}") from e
+        raise
+    except Exception as exc:
+        release()
+        raise gr.Error(f"Erro na geração: {exc}") from exc
     finally:
         stop_event.set()
         mem_thread.join(timeout=1)
         clean()
-
-
-def post_process_video(
-    frames: List[Image.Image],
-    upscale_factor: int,
-    target_fps: int,
-    source_fps: int,
-    stop_event: threading.Event,
-) -> List[Image.Image]:
-    """Aplica upscale e interpolação via FFmpeg (CPU)."""
-    # Por simplicidade, retorna frames originais
-    # Implementação real usaria FFmpeg subprocess
-    return frames
 
 
 # ============================================================
@@ -675,7 +674,7 @@ def post_process_video(
 # ============================================================
 
 def source(path: Optional[str]) -> Optional[Image.Image]:
-    if path:
+    if path and Path(path).is_file():
         with Image.open(path) as im:
             return ImageOps.exif_transpose(im).convert("RGB")
     return None
@@ -692,7 +691,9 @@ def fit(im: Image.Image, w: int, h: int, mode: str) -> Image.Image:
     return bg
 
 
-def preview(path: Optional[str], profile: str, layout: str, mode: str, model_key: str) -> Optional[Image.Image]:
+def preview(
+    path: Optional[str], profile: str, layout: str, mode: str, model_key: str
+) -> Optional[Image.Image]:
     im = source(path)
     if im is not None:
         w, h, *_ = spec(model_key, profile, layout, im, 0)
@@ -705,42 +706,55 @@ def preview(path: Optional[str], profile: str, layout: str, mode: str, model_key
 # ============================================================
 
 def validate(prompt: str, ab: str, neg: str, other: str, cfg: float) -> str:
-    if not prompt.strip():
+    if not (prompt or "").strip():
         return "Descreva a cena ou o movimento."
     if ab == "neg" and cfg <= 1:
         return "A/B exige CFG acima de 1. Ajuste a força do prompt."
-    if ab == "neg" and " ".join(neg.split()) == " ".join(other.split()):
-        return "Os negativos são iguais. Altere B ou desative a comparação."
+    if ab == "neg" and " ".join((neg or "").split()) == " ".join((other or "").split()):
+        return "Os negativos A e B são iguais. Altere B ou desative a comparação."
     return ""
 
 
 def check(
-    prompt: str, ab: str, neg: str, other: str, cfg: float,
-    camera: str, profile: str, duration: int, steps: int, model_key: str
+    prompt: str,
+    ab: str,
+    neg: str,
+    other: str,
+    cfg: float,
+    camera: str,
+    profile: str,
+    duration: int,
+    steps: int,
+    model_key: str,
 ) -> Tuple[str, Any, str]:
     error = validate(prompt, ab, neg, other, cfg)
     spec_obj = get_model_spec(model_key)
     if not spec_obj:
         return "Modelo inválido", gr.update(interactive=False), ""
-    
-    w, h, n, k, fps = spec(model_key, profile, "Automático", None, duration)
-    secs = duration or (n - 1) // fps
+
+    prof_key = resolve_profile_key(profile)
+    w, h, n, k, fps = spec(model_key, prof_key, "Automático", None, duration)
+    if spec_obj.max_frames <= 1:
+        secs_txt = "Keyframe (1 quadro)"
+    elif spec_obj.family == VideoModelFamily.COGVIDEO:
+        secs_txt = "6.1s (49q @ 8fps)"
+    else:
+        secs_val = int(duration) if (duration and int(duration) > 0) else get_profile_seconds(prof_key)
+        secs_txt = f"{secs_val}s ({n}q)"
+
     cost = ""
-    
     if spec_obj.family == VideoModelFamily.WAN and "A100" in GPU and not duration and not steps:
-        base_times = {"Prévia · 1 s": 8, "Curto · 2 s": 29, "Teste · 5 s": 88, "HD · 5 s": 303}
-        cost = f" · ref A100 ≈ {round(base_times.get(profile, 30) * (2 if ab != 'single' else 1))}s"
-    
-    if spec_obj.family == VideoModelFamily.COGVIDEO:
-        secs = 6.125  # 49 frames @ 8fps
-    
+        base_times = {"preview_1s": 8, "fast_2s": 29, "standard_5s": 88, "hd_5s": 303}
+        if prof_key in base_times:
+            cost = f" · ref A100 ≈ {round(base_times[prof_key] * (2 if ab != 'single' else 1))}s"
+
     if ab == "lora":
         cost += " · A sem LoRA / B com LoRA"
-    
-    final_prompt = compose_camera_prompt(prompt, camera)
+
+    final_prompt = compose_camera_prompt(prompt or "", camera)
     return (
-        error or f"{secs}s · {int(steps or k)} passos · {2 if ab != 'single' else 1} vídeo(s){cost}",
-        gr.update(interactive=not error, value="Comparar A/B" if ab != 'single' else "Gerar vídeo"),
+        error or f"{w}×{h} · {secs_txt} · {int(steps or k)} passos · {2 if ab != 'single' else 1} saída(s){cost}",
+        gr.update(interactive=not error, value="🎬 Comparar A/B" if ab != "single" else "🎬 Gerar Vídeo"),
         final_prompt,
     )
 
@@ -749,140 +763,209 @@ def check(
 # INTERRUPÇÃO E RENDER
 # ============================================================
 
-def interrupt(request: gr.Request):
-    gr.Info("Parada solicitada." if stop_job(request.session_hash) else "Nenhuma geração ativa.")
+def interrupt(request: gr.Request = None):
+    session = getattr(request, "session_hash", None)
+    gr.Info("Parada solicitada." if stop_job(session) else "Nenhuma geração ativa.")
 
 
 def run(
-    model_key: str, last_frame: str, img_path: str, prompt: str, profile: str, layout: str,
-    seed: int, cfg: float, neg: str, mode: str, camera: str, steps: int, ab: str, other: str,
-    duration: int, l1: str, w1: float, l2: str, w2: float,
-    request: gr.Request, progress: gr.Progress
+    model_key: str,
+    last_frame: Optional[str],
+    img_path: Optional[str],
+    prompt: str,
+    profile: str,
+    layout: str,
+    seed: int,
+    cfg: float,
+    neg: str,
+    mode: str,
+    camera: str,
+    steps: int,
+    ab: str,
+    other: str,
+    duration: int,
+    l1: Optional[str],
+    w1: float,
+    l2: Optional[str],
+    w2: float,
+    request: gr.Request = None,
+    progress: gr.Progress = gr.Progress(),
 ):
     error = validate(prompt, ab, neg, other, cfg)
     if error:
         gr.Warning(error)
         return
-    
-    # Validar modelo
+
+    resolved_key = resolve_model_key(model_key)
     try:
-        resolve(model_key, bool(img_path))
-    except gr.Error as e:
-        gr.Warning(str(e))
+        resolve(resolved_key, bool(img_path))
+    except gr.Error as exc:
+        gr.Warning(str(exc))
         return
-    
-    # Last frame só para LTX
-    spec_obj = get_model_spec(model_key)
-    if last_frame and (spec_obj.family != VideoModelFamily.LTX or not img_path):
-        raise gr.Error("Quadro final só funciona com LTX + imagem inicial.")
-    
-    # Resolver LoRAs
-    adapters = resolve_loras(model_key, bool(img_path), [(l1, w1), (l2, w2)])
+
+    spec_obj = get_model_spec(resolved_key)
+    if last_frame and (not spec_obj or spec_obj.family != VideoModelFamily.LTX or not img_path):
+        raise gr.Error("Quadro final só funciona com LTX Video + foto inicial.")
+
+    adapters = resolve_loras(resolved_key, bool(img_path), [(l1, w1), (l2, w2)])
     if ab == "lora" and not adapters:
-        gr.Warning("Envie um LoRA com peso > 0 para comparação.")
+        gr.Warning("Selecione pelo menos um LoRA com peso > 0 para comparação Sem/Com LoRA.")
         return
     if len(set(f for f, _, _ in adapters)) != len(adapters):
-        gr.Warning("LoRA duplicado.")
+        gr.Warning("LoRA duplicado nos slots 1 e 2.")
         return
     if any(Path(f).suffix.lower() != ".safetensors" for f, _, _ in adapters):
         raise gr.Error("Use arquivos .safetensors.")
-    
-    event = start_job(request.session_hash)
+
+    session = getattr(request, "session_hash", None)
+    event = start_job(session)
     try:
         yield from render(
-            model_key, last_frame, img_path, prompt, profile, layout, seed, cfg, neg, mode,
-            camera, steps, ab, other, duration, adapters, event, progress
+            resolved_key,
+            last_frame,
+            img_path,
+            prompt,
+            profile,
+            layout,
+            seed,
+            cfg,
+            neg,
+            mode,
+            camera,
+            steps,
+            ab,
+            other,
+            duration,
+            adapters,
+            event,
+            progress,
         )
     except Cancelled:
         yield gr.skip(), "Interrompido. Vídeos concluídos ficam no histórico.", gr.skip(), gr.skip(), gr.skip()
     finally:
-        finish_job(request.session_hash, event)
+        finish_job(session, event)
 
 
 def render(
-    model_key: str, last_frame: str, img_path: str, prompt: str, profile: str, layout: str,
-    seed: int, cfg: float, neg: str, mode: str, camera: str, steps: int, ab: str, other: str,
-    duration: int, adapters: Tuple, event: threading.Event, progress: gr.Progress
+    model_key: str,
+    last_frame: Optional[str],
+    img_path: Optional[str],
+    prompt: str,
+    profile: str,
+    layout: str,
+    seed: int,
+    cfg: float,
+    neg: str,
+    mode: str,
+    camera: str,
+    steps: int,
+    ab: str,
+    other: str,
+    duration: int,
+    adapters: Tuple,
+    event: threading.Event,
+    progress: Callable,
 ):
-    original = prompt
-    spec_obj = get_model_spec(model_key)
-    seconds = duration or (get_profile_frames(profile))
+    prof_key = resolve_profile_key(profile)
+    cam_key = resolve_camera_key(camera)
+    seconds = int(duration) if (duration and int(duration) > 0) else get_profile_seconds(prof_key)
     if not 1 <= seconds <= 10:
-        raise gr.Error("Escolha 1 a 10 segundos.")
-    
+        raise gr.Error("Escolha entre 1 e 10 segundos.")
+
+    expanded_prompt = expand_wildcards(prompt, WILDCARD_MANAGER)
+    expanded_neg = expand_wildcards(neg or "", WILDCARD_MANAGER)
+    expanded_other = expand_wildcards(other or "", WILDCARD_MANAGER)
+
     seed = int(seed) if seed is not None and seed >= 0 else secrets.randbits(32)
     im = source(img_path)
-    last_im = source(last_frame) if last_frame else None
     group = secrets.token_hex(5)
-    prompt = compose_camera_prompt(prompt, camera)
-    files = []
+    full_prompt = compose_camera_prompt(expanded_prompt, cam_key)
+    files: List[str] = []
     comparison = ab
     ab_flag = comparison != "single"
-    
+
     if comparison == "lora":
-        other = neg
-    
-    for variant, negative in ([("A", neg), ("B", other)] if ab_flag else [("A", neg)]):
+        expanded_other = expanded_neg
+
+    from studio_library import LIBRARY
+
+    labels = {row["sha"]: key for key, row in LIBRARY.video_loras.items()}
+    table = str(OUT / "comparativo.csv")
+    video = ""
+    msg = ""
+    meta = ""
+
+    for variant, negative in ([("A", expanded_neg), ("B", expanded_other)] if ab_flag else [("A", expanded_neg)]):
         if event.is_set():
             raise Cancelled()
-        
-        selected = () if comparison == "lora" and variant == "A" else adapters
-        
-        # Labels para LoRAs
-        from studio_library import LIBRARY
-        labels = {row["sha"]: key for key, row in LIBRARY.video_loras.items()}
-        
+
+        selected = () if (comparison == "lora" and variant == "A") else adapters
         details = dict(
             arquivos_lora=[Path(f).stem for f, _, _ in selected],
             motor=model_key,
             quadro_final=Path(last_frame).name if last_frame else "",
             comparacao=comparison,
             segundos=seconds,
-            descricao=original,
+            descricao=expanded_prompt,
             formato=layout,
-            loras=[(labels.get(Path(f).stem, Path(f).name), w) for f, w, _ in selected],
+            loras=[(labels.get(Path(f).stem, nm or Path(f).name), wt) for f, wt, nm in selected],
             grupo=group,
             variante=variant,
             origem=Path(img_path).name if img_path else "",
             referencia=hashlib.sha256(im.tobytes()).hexdigest() if im else "",
             ajuste=mode if img_path else "",
-            camera=camera,
+            camera=cam_key,
             face_fix=False,
             face_strength=0.35,
             upscale_factor=1,
             interpolate_fps=24,
-            ip_adapter_image=None,
-            ip_adapter_scale=0.6,
         )
-        
+
         def update(frac, desc):
             progress((frac + (variant == "B")) / (2 if ab_flag else 1), desc=f"{variant} · {desc}")
-        
+
         video, msg, meta, table = generate(
-            im, prompt, profile, layout, seed, cfg, negative, mode, steps,
-            details, update, selected, event, last_frame
+            im,
+            full_prompt,
+            prof_key,
+            layout,
+            seed,
+            cfg,
+            negative,
+            mode,
+            steps,
+            details,
+            update,
+            selected,
+            event,
+            last_frame,
         )
         files.extend([video, meta])
         if variant == "A":
             yield video, msg, meta, table, None
-    
+
     if ab_flag:
         video = str(OUT / f"AB_{group}.mp4")
-        with io.get_reader(files[0]) as a, io.get_reader(files[2]) as b, \
-             io.get_writer(video, fps=history[-1]["fps"], quality=8, codec="libx264") as writer:
+        with io.get_reader(files[0]) as a, io.get_reader(files[2]) as b, io.get_writer(
+            video, fps=history[-1]["fps"], quality=8, codec="libx264"
+        ) as writer:
             for left, right in zip(a, b):
                 if event.is_set():
                     raise Cancelled()
                 writer.append_data(np.hstack((left, right)))
         files.append(video)
-        msg = f"**A à esquerda · B à direita** · Seed {seed} · Geração {history[-2]['geracao_s']:.1f}s / {history[-1]['geracao_s']:.1f}s"
+        msg = (
+            f"**A à esquerda · B à direita** · Seed `{seed}` · "
+            f"Geração {history[-2]['geracao_s']:.1f}s / {history[-1]['geracao_s']:.1f}s"
+        )
         if comparison == "lora":
             msg = msg.replace("A à esquerda · B à direita", "A sem LoRA · B com LoRA")
-    
+
     bundle = OUT / f"teste_{group}.zip"
-    with zipfile.ZipFile(bundle, "w") as z:
-        for f in files + [table]:
-            z.write(f, Path(f).name)
+    with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        for f in files + ([table] if table and Path(table).exists() else []):
+            if f and Path(f).exists():
+                z.write(f, Path(f).name)
     yield video, msg, meta, table, str(bundle)
 
 
@@ -891,70 +974,106 @@ def render(
 # ============================================================
 
 def listing():
-    choices = [
-        (f"{i+1} · {r['variante']} · {r['largura']}×{r['altura']} · {r['seed']} · {r['descricao'][:42]}", r["arquivo"])
+    items = [
+        (
+            f"{i + 1} · {r.get('variante', 'A')} · {r.get('largura', '?')}×{r.get('altura', '?')} · "
+            f"{r.get('seed', '?')} · {str(r.get('descricao', r.get('prompt', '')))[:42]}",
+            r["arquivo"],
+        )
         for i, r in enumerate(history)
+        if "arquivo" in r
     ]
-    return gr.update(choices=choices[::-1], value=choices[-1][1] if choices else None)
+    return gr.update(choices=items[::-1], value=items[-1][1] if items else None)
 
 
 def pick(name: str):
-    if name and any(i["arquivo"] == name for i in history):
+    if name and any(i.get("arquivo") == name for i in history):
         return str(OUT / name), str((OUT / name).with_suffix(".json"))
     return None, None
 
 
-def restore(file: str):
+def restore(file: Any):
     if not file:
         raise gr.Error("Selecione uma configuração JSON.")
+    fpath = file.name if hasattr(file, "name") else str(file)
     try:
-        d = json.loads(Path(file).read_text(encoding="utf-8-sig"))
-        assert d["perfil"] in QUALITY_PROFILES
-        cam = d.get("camera", "Livre")
-        assert cam in CAMERA_PRESETS
-        assert d.get("motor", "wan22_ti2v_5b") in VIDEO_MODELS
-        
+        d = json.loads(Path(fpath).read_text(encoding="utf-8-sig"))
+        model_key = resolve_model_key(d.get("motor", "wan22_ti2v_5b"))
+        if model_key not in VIDEO_MODELS:
+            raise ValueError(f"Modelo desconhecido: {model_key}")
+
+        prof_key = resolve_profile_key(d.get("perfil", "standard_5s"))
+        cam_key = resolve_camera_key(d.get("camera", "free"))
+        fmt = d.get("formato", "Automático")
+        if fmt not in ("Automático", "Horizontal", "Vertical", "Quadrado"):
+            fmt = "Automático"
+
+        cfg_val = float(d.get("cfg", 5.0))
+        steps_val = int(d.get("passos", 0))
+        secs_val = int(d.get("segundos", max(1, round(int(d.get("quadros", 121)) / 24))))
+        secs_val = min(max(secs_val, 0), 10)
+        ajuste_val = d.get("ajuste") or "Preservar com bordas desfocadas"
+        if ajuste_val not in ("Preservar com bordas desfocadas", "Recorte central"):
+            ajuste_val = "Preservar com bordas desfocadas"
+
+        # Ordem exata dos 17 outputs conectados em studio_video_ui.py:
+        # [model, last, prompt, profile, layout, seed, cfg, neg, camera, steps, duration, ab,
+        #  img, lora_slots[0], lora_slots[2], mode, choose]
         values = [
-            d.get("motor", "wan22_ti2v_5b"),
-            None,  # last_frame
+            model_key,
+            None,
             d.get("descricao", d.get("prompt", "")),
-            d["perfil"],
-            d.get("formato", "Automático"),
-            int(d["seed"]),
-            float(d["cfg"]),
-            d["negativo"],
-            cam,
-            int(d["passos"]),
-            int(d.get("segundos", round(d["quadros"] / 24))),
-            "single",  # ab
-            d.get("negativo", ""),  # other
-            None,  # img
-            None, None,  # lora slots
-            d.get("ajuste", "Recorte central"),
-            gr.update(value=None),  # choose
+            prof_key,
+            fmt,
+            int(d.get("seed", 42)),
+            cfg_val,
+            d.get("negativo", ""),
+            cam_key,
+            steps_val,
+            secs_val,
+            "single",
+            None,
+            None,
+            None,
+            ajuste_val,
+            gr.update(value=None),
         ]
-        assert 1 <= values[7] <= 8 and 1 <= values[9] <= 60 and 1 <= values[10] <= 10
-        assert values[3] in ["Automático", "Horizontal", "Vertical", "Quadrado"]
-        
+
         needs = [str(d.get("origem") or "imagem original")] if d.get("modo") == "Imagem" else []
-        needs.extend(str(a[0]) for a in d.get("loras", []))
-        gr.Info("Configuração restaurada." + (" Reenvie " + ", ".join(needs) if needs else ""))
+        needs.extend(str(a[0]) if isinstance(a, (list, tuple)) else str(a) for a in d.get("loras", []))
+        gr.Info("Configuração restaurada." + (" Reenvie: " + ", ".join(needs) if needs else ""))
         return values
-    except Exception as e:
-        raise gr.Error(f"JSON incompatível: {e}")
+    except Exception as exc:
+        raise gr.Error(f"JSON incompatível: {exc}")
 
-
-# ============================================================
-# EXPORTS
-# ============================================================
 
 __all__ = [
-    "generate", "run", "render", "interrupt", "check", "validate",
-    "spec", "dimensions", "preview", "source", "fit", "compose_camera_prompt",
-    "get_negative_prompt", "listing", "pick", "restore",
-    "build_video_structured_prompt", "estimate_video_prompt_tokens",
-    "refine_faces_in_video", "prepare_keyframe_conditioning",
-    "load_video_ip_adapter", "post_process_video",
-    "VIDEO_STYLE_PRESETS", "VIDEO_LIGHTING_PRESETS", "VIDEO_ENVIRONMENT_PRESETS",
-    "history", "OUT", "Cancelled",
+    "generate",
+    "run",
+    "render",
+    "interrupt",
+    "check",
+    "validate",
+    "spec",
+    "dimensions",
+    "preview",
+    "source",
+    "fit",
+    "compose_camera_prompt",
+    "get_negative_prompt",
+    "listing",
+    "pick",
+    "restore",
+    "build_video_structured_prompt",
+    "estimate_video_prompt_tokens",
+    "refine_faces_in_video",
+    "prepare_keyframe_conditioning",
+    "load_video_ip_adapter",
+    "post_process_video",
+    "VIDEO_STYLE_PRESETS",
+    "VIDEO_LIGHTING_PRESETS",
+    "VIDEO_ENVIRONMENT_PRESETS",
+    "history",
+    "OUT",
+    "Cancelled",
 ]

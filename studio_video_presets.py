@@ -1,96 +1,92 @@
-"""Presets expandidos para vídeo — perfis, câmeras, negativos, estilos, iluminação, ambiente."""
+"""Presets expandidos para vídeo — perfis, câmeras, negativos, estilos, iluminação, ambiente e templates."""
+from typing import Any, Dict, List, Tuple
+
 from studio_video_models import (
-    QUALITY_PROFILES, CAMERA_PRESETS, NEGATIVE_PRESETS,
-    VIDEO_STYLE_PRESETS, VIDEO_LIGHTING_PRESETS, VIDEO_ENVIRONMENT_PRESETS,
-    get_profile_steps, get_profile_frames, get_profile_resolution_scale,
-    compose_camera_prompt, get_negative_prompt,
+    CAMERA_PRESETS,
+    NEGATIVE_PRESETS,
+    QUALITY_PROFILES,
+    VIDEO_ENVIRONMENT_PRESETS,
+    VIDEO_LIGHTING_PRESETS,
+    VIDEO_STYLE_PRESETS,
+    VideoModelFamily,
+    compose_camera_prompt,
+    get_negative_prompt,
+    get_profile_frames,
+    get_profile_resolution_scale,
+    get_profile_seconds,
+    get_profile_steps,
 )
-
-# ============================================================
-# EXPORTS DIRETOS DO studio_video_models
-# ============================================================
-
-profiles = QUALITY_PROFILES
-basic = NEGATIVE_PRESETS["basic"]
-presets = NEGATIVE_PRESETS
-cameras = CAMERA_PRESETS
-
-# Estilos, Iluminação, Ambiente para vídeo
-STYLE_PRESETS = VIDEO_STYLE_PRESETS
-LIGHTING_PRESETS = VIDEO_LIGHTING_PRESETS
-ENVIRONMENT_PRESETS = VIDEO_ENVIRONMENT_PRESETS
-
-# Funções utilitárias
-def compose(prompt: str, camera: str) -> str:
-    return compose_camera_prompt(prompt, camera)
-
 
 # ============================================================
 # PERFIS EXPANDIDOS COM MAIS OPÇÕES
 # ============================================================
 
-# Adicionar perfis extras para modelos específicos
-EXTRA_PROFILES = {
+EXTRA_PROFILES: Dict[str, Dict[str, Any]] = {
     "ultra_fast_1s": {
         "label": "Ultra Rápido · 1s",
         "description": "Máxima velocidade para teste de composição",
+        "seconds": 1,
         "frames": 25,
         "steps": {
-            "Wan 2.2": 6,
-            "CogVideoX": 4,
-            "LTX Video": 2,
-            "HunyuanVideo": 8,
-            "Krea": 5,
-            "MiniMax": 5,
+            VideoModelFamily.WAN: 6,
+            VideoModelFamily.COGVIDEO: 4,
+            VideoModelFamily.LTX: 4,
+            VideoModelFamily.HUNYUAN: 8,
+            VideoModelFamily.KREA: 5,
+            VideoModelFamily.MINIMAX: 5,
+            VideoModelFamily.FLUX: 4,
+            VideoModelFamily.QWEN: 6,
+            VideoModelFamily.ZIMAGE: 4,
         },
         "resolution_scale": 0.4,
     },
     "quality_10s": {
         "label": "Qualidade · 10s",
         "description": "Máxima qualidade para duração longa",
+        "seconds": 10,
         "frames": 241,
         "steps": {
-            "Wan 2.2": 50,
-            "CogVideoX": 35,
-            "LTX Video": 20,
-            "HunyuanVideo": 50,
-            "Krea": 40,
-            "MiniMax": 40,
+            VideoModelFamily.WAN: 50,
+            VideoModelFamily.COGVIDEO: 35,
+            VideoModelFamily.LTX: 24,
+            VideoModelFamily.HUNYUAN: 50,
+            VideoModelFamily.KREA: 40,
+            VideoModelFamily.MINIMAX: 40,
+            VideoModelFamily.FLUX: 24,
+            VideoModelFamily.QWEN: 28,
+            VideoModelFamily.ZIMAGE: 9,
         },
         "resolution_scale": 1.0,
     },
     "hd_10s": {
         "label": "HD · 10s",
         "description": "Alta resolução + duração longa (experimental)",
+        "seconds": 10,
         "frames": 241,
         "steps": {
-            "Wan 2.2": 60,
-            "CogVideoX": 40,
-            "LTX Video": 24,
-            "HunyuanVideo": 60,
-            "Krea": 50,
-            "MiniMax": 50,
+            VideoModelFamily.WAN: 60,
+            VideoModelFamily.COGVIDEO: 40,
+            VideoModelFamily.LTX: 28,
+            VideoModelFamily.HUNYUAN: 60,
+            VideoModelFamily.KREA: 50,
+            VideoModelFamily.MINIMAX: 50,
+            VideoModelFamily.FLUX: 28,
+            VideoModelFamily.QWEN: 32,
+            VideoModelFamily.ZIMAGE: 9,
         },
         "resolution_scale": 1.5,
     },
 }
 
-# Mesclar perfis extras
-ALL_PROFILES = {**QUALITY_PROFILES, **EXTRA_PROFILES}
+QUALITY_PROFILES.update(EXTRA_PROFILES)
+ALL_PROFILES: Dict[str, Dict[str, Any]] = QUALITY_PROFILES
 
 
 # ============================================================
 # PRESETS DE CÂMERA EXPANDIDOS
 # ============================================================
 
-EXTRA_CAMERAS = {
-    "handheld": "Subtle handheld camera movement, natural micro-shake, documentary style.",
-    "crane_up": "Crane shot rising smoothly, revealing environment from above.",
-    "crane_down": "Crane shot descending smoothly, approaching subject from above.",
-    "zoom_in": "Slow optical zoom in, maintaining focus on subject.",
-    "zoom_out": "Slow optical zoom out, revealing context.",
-    "dutch_angle": "Tilted camera angle (15-30 degrees), dynamic tension.",
-    "snappy": "Quick snappy camera moves, energetic pacing, music video style.",
+EXTRA_CAMERAS: Dict[str, str] = {
     "fpv": "FPV drone flight, fast proximity maneuvers, immersive perspective.",
     "timelapse": "Timelapse photography, accelerated time, smooth motion.",
     "slowmo": "Slow motion, high frame rate capture, detailed motion.",
@@ -98,29 +94,82 @@ EXTRA_CAMERAS = {
     "rack_focus": "Rack focus pull, shifting focus between foreground and background.",
 }
 
-ALL_CAMERAS = {**CAMERA_PRESETS, **EXTRA_CAMERAS}
+CAMERA_PRESETS.update(EXTRA_CAMERAS)
+ALL_CAMERAS: Dict[str, str] = CAMERA_PRESETS
+
+CAMERA_DISPLAY_NAMES: Dict[str, str] = {
+    "free": "Livre",
+    "locked": "Tripé Fixo",
+    "full_body": "Corpo Inteiro (Tracking)",
+    "orbit": "Órbita Lateral",
+    "push_in": "Push-In Suave",
+    "lateral_track": "Tracking Lateral",
+    "dolly_out": "Dolly Out (Recuo)",
+    "aerial": "Drone / Aérea",
+    "macro": "Macro Close-Up",
+    "handheld": "Handheld (Documentário)",
+    "crane_up": "Grua Subindo (Crane Up)",
+    "crane_down": "Grua Descendo (Crane Down)",
+    "zoom_in": "Zoom Óptico In",
+    "zoom_out": "Zoom Óptico Out",
+    "dutch_angle": "Dutch Angle (Inclinado)",
+    "snappy": "Movimento Rápido (Videoclipe)",
+    "fpv": "Drone FPV Imersivo",
+    "timelapse": "Timelapse",
+    "slowmo": "Câmera Lenta (Slow Motion)",
+    "whip_pan": "Whip Pan Dinâmico",
+    "rack_focus": "Rack Focus (Troca de Foco)",
+}
 
 
 # ============================================================
 # NEGATIVE PRESETS EXPANDIDOS
 # ============================================================
 
-EXTRA_NEGATIVES = {
-    "anime": "3d render, photorealistic, realistic, photo, live action, bad lineart, broken lines, messy sketch, wrong anatomy",
-    "cinematic": "amateur, handheld shake, auto-focus hunting, overexposed, underexposed, color cast, noise, grain, vignetting, bad composition",
-    "portrait_video": "blurry face, distorted eyes, facial morphing, flicker, abrupt head turns, identity change, asymmetric face, bad anatomy, extra teeth, missing teeth",
+EXTRA_NEGATIVES: Dict[str, str] = {
+    "portrait_video": (
+        "blurry face, distorted eyes, facial morphing, flicker, abrupt head turns, "
+        "identity change, asymmetric face, bad anatomy, extra teeth, missing teeth"
+    ),
     "landscape": "buildings, people, cars, artificial structures, watermark, text, title, credits, ui, hud",
     "abstract": "recognizable objects, faces, people, animals, text, logos, watermarks, realistic, photographic",
 }
 
-ALL_NEGATIVES = {**NEGATIVE_PRESETS, **EXTRA_NEGATIVES}
+NEGATIVE_PRESETS.update(EXTRA_NEGATIVES)
+ALL_NEGATIVES: Dict[str, str] = NEGATIVE_PRESETS
+
+NEGATIVE_DISPLAY_NAMES: Dict[str, str] = {
+    "basic": "Básico",
+    "detailed": "Detalhado",
+    "cinematic": "Cinemático",
+    "portrait": "Retrato",
+    "portrait_video": "Retrato em Movimento",
+    "walking": "Caminhada / Corpo",
+    "vehicle": "Veículos",
+    "anime": "Anime / 2D",
+    "landscape": "Paisagem Limpa",
+    "abstract": "Abstrato",
+}
+
+# Exports compatíveis
+profiles = ALL_PROFILES
+basic = ALL_NEGATIVES["basic"]
+presets = ALL_NEGATIVES
+cameras = ALL_CAMERAS
+STYLE_PRESETS = VIDEO_STYLE_PRESETS
+LIGHTING_PRESETS = VIDEO_LIGHTING_PRESETS
+ENVIRONMENT_PRESETS = VIDEO_ENVIRONMENT_PRESETS
+
+
+def compose(prompt: str, camera: str) -> str:
+    return compose_camera_prompt(prompt, camera)
 
 
 # ============================================================
-# TEMPLATE DE PROMPTS PRONTOS (PARA INSERÇÃO RÁPIDA)
+# TEMPLATES DE PROMPTS PRONTOS
 # ============================================================
 
-PROMPT_TEMPLATES = {
+PROMPT_TEMPLATES: Dict[str, Dict[str, str]] = {
     "Cinematic Landscape": {
         "prompt": "Epic cinematic landscape, vast mountains, dramatic clouds, golden hour lighting, volumetric fog, 8k",
         "camera": "aerial",
@@ -205,35 +254,47 @@ PROMPT_TEMPLATES = {
 
 
 # ============================================================
-# HELPERS PARA UI
+# HELPERS PARA UI GRADIO
 # ============================================================
 
-def get_all_profiles() -> Dict:
+def get_all_profiles() -> Dict[str, Dict[str, Any]]:
     return ALL_PROFILES
 
 
-def get_all_cameras() -> Dict:
+def get_all_cameras() -> Dict[str, str]:
     return ALL_CAMERAS
 
 
-def get_all_negatives() -> Dict:
+def get_all_negatives() -> Dict[str, str]:
     return ALL_NEGATIVES
 
 
-def get_prompt_templates() -> Dict:
+def get_prompt_templates() -> Dict[str, Dict[str, str]]:
     return PROMPT_TEMPLATES
 
 
-def get_profile_labels() -> List[str]:
-    return [v["label"] for v in ALL_PROFILES.values()]
+def get_profile_choices() -> List[Tuple[str, str]]:
+    return [(v["label"], k) for k, v in ALL_PROFILES.items()]
 
 
-def get_camera_labels() -> List[str]:
-    return list(ALL_CAMERAS.keys())
+def get_camera_choices() -> List[Tuple[str, str]]:
+    return [(CAMERA_DISPLAY_NAMES.get(k, k), k) for k in ALL_CAMERAS.keys()]
 
 
-def get_negative_labels() -> List[str]:
-    return list(ALL_NEGATIVES.keys())
+def get_negative_choices() -> List[Tuple[str, str]]:
+    return [(NEGATIVE_DISPLAY_NAMES.get(k, k), k) for k in ALL_NEGATIVES.keys()]
+
+
+def get_profile_labels() -> List[Tuple[str, str]]:
+    return get_profile_choices()
+
+
+def get_camera_labels() -> List[Tuple[str, str]]:
+    return get_camera_choices()
+
+
+def get_negative_labels() -> List[Tuple[str, str]]:
+    return get_negative_choices()
 
 
 def get_style_labels() -> List[str]:
@@ -248,18 +309,35 @@ def get_environment_labels() -> List[str]:
     return list(ENVIRONMENT_PRESETS.keys())
 
 
-# ============================================================
-# EXPORTS
-# ============================================================
-
 __all__ = [
-    "profiles", "basic", "presets", "cameras",
-    "STYLE_PRESETS", "LIGHTING_PRESETS", "ENVIRONMENT_PRESETS",
-    "compose", "get_negative_prompt",
-    "ALL_PROFILES", "ALL_CAMERAS", "ALL_NEGATIVES",
+    "profiles",
+    "basic",
+    "presets",
+    "cameras",
+    "STYLE_PRESETS",
+    "LIGHTING_PRESETS",
+    "ENVIRONMENT_PRESETS",
+    "compose",
+    "get_negative_prompt",
+    "get_profile_steps",
+    "get_profile_frames",
+    "get_profile_seconds",
+    "get_profile_resolution_scale",
+    "ALL_PROFILES",
+    "ALL_CAMERAS",
+    "ALL_NEGATIVES",
     "PROMPT_TEMPLATES",
-    "get_all_profiles", "get_all_cameras", "get_all_negatives",
-    "get_prompt_templates", "get_profile_labels", "get_camera_labels",
-    "get_negative_labels", "get_style_labels", "get_lighting_labels",
+    "get_all_profiles",
+    "get_all_cameras",
+    "get_all_negatives",
+    "get_prompt_templates",
+    "get_profile_choices",
+    "get_camera_choices",
+    "get_negative_choices",
+    "get_profile_labels",
+    "get_camera_labels",
+    "get_negative_labels",
+    "get_style_labels",
+    "get_lighting_labels",
     "get_environment_labels",
 ]
