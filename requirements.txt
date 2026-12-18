@@ -26,13 +26,3 @@ numpy==1.26.4
 requests==2.32.3
 tqdm==4.66.6
 PyYAML==6.0.1
-
-# Vídeo - Modelos (instalados via git ou HF Hub)
-# wan22 @ git+https://github.com/Wan-Video/Wan2.2.git
-# cogvideox @ git+https://github.com/THUDM/CogVideo.git
-# ltx-video @ git+https://github.com/Lightricks/LTX-Video.git
-# hunyuan-video @ git+https://github.com/Tencent/HunyuanVideo.git
-
-# Pós-processamento (opcional)
-# realesrgan==0.3.0
-# rife-ncnn-vulkan (binário externo)
