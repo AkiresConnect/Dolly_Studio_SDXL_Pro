@@ -1,0 +1,13 @@
+armor
+robe
+cloak
+crown
+tiara
+cape
+leather armor
+plate armor
+chainmail
+wizard robe
+priest vestments
+royal garments
+peasant clothes

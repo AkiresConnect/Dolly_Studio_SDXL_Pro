@@ -1,0 +1,10 @@
+suit
+tie
+dress shirt
+blazer
+dress shoes
+evening gown
+cocktail dress
+tuxedo
+bow tie
+cufflinks

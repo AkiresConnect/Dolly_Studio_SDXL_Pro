@@ -1,0 +1,32 @@
+low quality
+worst quality
+bad quality
+blurry
+out of focus
+pixelated
+jpeg artifacts
+compression artifacts
+noise
+grain
+oversaturated
+underexposed
+overexposed
+bad anatomy
+deformed
+mutated
+extra limbs
+missing limbs
+fused fingers
+too many fingers
+watermark
+text
+signature
+username
+logo
+banner
+cropped
+cut off
+frame
+border
+letterbox
+pillarbox

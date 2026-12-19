@@ -1,0 +1,16 @@
+smiling
+laughing
+serious
+angry
+sad
+surprised
+confused
+thoughtful
+worried
+excited
+bored
+determined
+peaceful
+fearful
+disgusted
+neutral

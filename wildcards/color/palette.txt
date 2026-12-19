@@ -1,0 +1,19 @@
+monochromatic
+complementary
+analogous
+triadic
+tetradic
+warm colors
+cool colors
+earth tones
+pastel
+neon
+vibrant
+muted
+desaturated
+black and white
+sepia
+cyan and orange
+teal and orange
+red and cyan
+purple and green

@@ -1,0 +1,21 @@
+sunny
+cloudy
+overcast
+rainy
+stormy
+thunderstorm
+snowy
+blizzard
+foggy
+misty
+hazy
+clear sky
+partly cloudy
+drizzle
+downpour
+hail
+sleet
+tornado
+hurricane
+sandstorm
+dust storm

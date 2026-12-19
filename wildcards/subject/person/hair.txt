@@ -1,0 +1,20 @@
+long hair
+short hair
+curly hair
+straight hair
+wavy hair
+blonde hair
+brown hair
+black hair
+red hair
+white hair
+gray hair
+colored hair
+bald
+buzz cut
+ponytail
+braids
+dreadlocks
+afro
+bob cut
+pixie cut

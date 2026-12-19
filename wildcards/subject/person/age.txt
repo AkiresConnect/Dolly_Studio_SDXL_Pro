@@ -1,0 +1,13 @@
+child
+teenager
+young adult
+adult
+middle-aged
+elderly
+20s
+30s
+40s
+50s
+60s
+70s
+80s

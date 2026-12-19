@@ -1,0 +1,19 @@
+wide angle
+telephoto
+macro
+fisheye
+tilt-shift
+depth of field
+bokeh
+sharp focus
+soft focus
+dutch angle
+low angle
+high angle
+bird's eye view
+worm's eye view
+close-up
+extreme close-up
+medium shot
+long shot
+establishing shot

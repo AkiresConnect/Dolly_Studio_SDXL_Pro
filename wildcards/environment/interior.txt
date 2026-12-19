@@ -1,0 +1,19 @@
+living room
+bedroom
+kitchen
+bathroom
+office
+studio
+workshop
+laboratory
+library
+gallery
+ballroom
+dungeon
+tavern
+throne room
+spaceship bridge
+engine room
+cargo bay
+medical bay
+server room

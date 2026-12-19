@@ -1,0 +1,23 @@
+city street
+downtown
+suburb
+alley
+plaza
+park
+skyscraper
+bridge
+tunnel
+subway station
+train station
+airport
+harbor
+market
+mall
+restaurant
+cafe
+library
+museum
+theater
+stadium
+school
+hospital

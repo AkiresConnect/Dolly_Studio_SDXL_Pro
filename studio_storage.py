@@ -115,8 +115,8 @@ def validate(data: Dict[str, Any]) -> Dict[str, Any]:
             ):
                 raise ValueError(f"Cadastro inválido ou ID repetido em {key}.")
             seen.add(row["id"])
-            if key == "loras" and not 0.1 <= float(row.get("default_weight", 0.85)) <= 1.5:
-                raise ValueError("Peso do LoRA fora do intervalo 0.10 a 1.50.")
+            if key == "loras" and not 0.05 <= float(row.get("default_weight", 0.85)) <= 1.5:
+                raise ValueError("Peso do LoRA fora do intervalo 0.05 a 1.50.")
 
     presets = data.get("positive_presets")
     if not isinstance(presets, dict) or not all(isinstance(v, str) for v in presets.values()):
@@ -128,15 +128,21 @@ def validate(data: Dict[str, Any]) -> Dict[str, Any]:
     for name, item in videos.items():
         if not (
             isinstance(name, str)
+            and name.strip()
             and isinstance(item, dict)
-            and item.get("type") == "video"
+            and item.get("type") in ("video", "both")
             and isinstance(item.get("model"), str)
             and item.get("mode") in ("Texto", "Imagem", "Ambos")
-            and isinstance(item.get("sha"), str)
-            and len(item["sha"]) == 64
-            and all(c in "0123456789abcdef" for c in item["sha"])
         ):
             raise ValueError("Cadastro de LoRA de vídeo inválido.")
+        sha = item.get("sha", "")
+        src = item.get("source", "")
+        valid_sha = isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)
+        valid_src = isinstance(src, str) and bool(src.strip())
+        if not (valid_sha or valid_src):
+            raise ValueError(f"LoRA de vídeo '{name}' precisa de hash SHA-256 ou URL/caminho de origem.")
+        if "default_weight" in item and not 0.05 <= float(item["default_weight"]) <= 1.5:
+            raise ValueError("Peso padrão do LoRA de vídeo fora do intervalo 0.05 a 1.50.")
 
     recipes = data.get("recipes", {})
     if not isinstance(recipes, dict):

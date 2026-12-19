@@ -1,4 +1,5 @@
-"""Pipelines de geração de imagem (SDXL) — txt2img, edit, ip-adapter, multi-subject."""
+"""Pipelines de geração de imagem V5.2 (SDXL/Pony + FLUX, Krea 2, Qwen Image, Z-Image) — txt2img, edit, ip-adapter, multi-subject."""
+import inspect
 import math
 from concurrent.futures import ThreadPoolExecutor, wait
 import random
@@ -11,15 +12,15 @@ import torch
 from PIL import Image, ImageDraw, ImageFilter
 
 from studio_core import (
-    ANATOMY_NEGATIVE_BOOST, RESOLUTIONS,
+    ANATOMY_NEGATIVE_BOOST, DISTILLED_ZERO_CFG_REPOS, RESOLUTIONS,
     start_job, finish_job, ENGINE, monitor, report,
     auto_crop_reference_face, build_prompt_kwargs,
     composite_masked, create_zone_mask, detect_faces_boxes,
     estimate_prompt_tokens, extract_editor_image_and_mask,
-    get_recent_logs, prepare_sdxl_image, save_output_image,
+    get_recent_logs, is_dit_image_model, prepare_sdxl_image, save_output_image,
     snap64, translate_batch_pt_en, translate_text_pt_en, ui_log,
 )
-from studio_library import LIBRARY
+from studio_library import DEFAULT_CHECKPOINT_ID, LIBRARY
 from studio_presets import compose_structured_prompt
 from studio_wildcards import expand_wildcards
 
@@ -94,14 +95,44 @@ def mix_triggers(primary, enabled, extras):
     return ", ".join(t for t in tags if t)
 
 
-def _prepare_model_and_lora(ckpt_id, lora_id, lora_weight, accel_mode, sampler_key, use_offload, use_vae_fp16_fix, keep_ip_adapter=False, extras=()):
+def _prepare_model_and_lora(
+    ckpt_id,
+    lora_id,
+    lora_weight,
+    accel_mode,
+    sampler_key,
+    use_offload,
+    use_vae_fp16_fix,
+    keep_ip_adapter=False,
+    extras=(),
+    require_sdxl=False,
+):
     ckpt = LIBRARY.get_checkpoint(ckpt_id)
-    lora = LIBRARY.get_lora(lora_id)
-    pipe = ENGINE.ensure_base_model(ckpt["source"], bool(use_offload), use_vae_fp16_fix=bool(use_vae_fp16_fix))
-    if not keep_ip_adapter: ENGINE.ensure_ip_adapter(None)
-    lora_msg = ENGINE.ensure_lora(accel_mode, custom_lora=lora["source"] if lora else None,
-                                   custom_weight=float(lora_weight) if lora else 0.85,
-                                   custom_label=lora["name"] if lora else "", extras=extras)
+    if require_sdxl and is_dit_image_model(ckpt["source"], family=ckpt.get("family", ""), arch=ckpt.get("arch", "")):
+        ui_log(f"Aba requer pipeline SDXL — alternando de {ckpt['name']} para Pony Diffusion V6 XL.")
+        ckpt = LIBRARY.get_checkpoint(DEFAULT_CHECKPOINT_ID)
+        lora = LIBRARY.get_lora(lora_id)
+        if lora and lora.get("family") in ("FLUX", "Krea 2", "Qwen Image", "Z-Image"):
+            lora = None
+    else:
+        lora = LIBRARY.get_lora(lora_id)
+    pipe = ENGINE.ensure_base_model(
+        ckpt["source"],
+        bool(use_offload),
+        use_vae_fp16_fix=bool(use_vae_fp16_fix),
+        family=ckpt.get("family", "Pony"),
+        arch=ckpt.get("arch", ""),
+        pipeline_class_name=ckpt.get("pipeline_class", ""),
+    )
+    if not keep_ip_adapter:
+        ENGINE.ensure_ip_adapter(None)
+    lora_msg = ENGINE.ensure_lora(
+        accel_mode,
+        custom_lora=lora["source"] if lora else None,
+        custom_weight=float(lora_weight) if lora else 0.85,
+        custom_label=lora["name"] if lora else "",
+        extras=extras,
+    )
     ENGINE.apply_scheduler(sampler_key)
     return pipe, ckpt, lora, lora_msg
 
@@ -252,6 +283,19 @@ def run_txt2img(ckpt_id, lora_id, lora_weight, quality_profile, res_key, num_ima
 
         accel_mode, eff_sampler, eff_steps, eff_cfg, eff_face_fix = _resolve_profile_params(
             quality_profile, manual_accel, manual_sampler, manual_steps, manual_cfg, manual_face_fix)
+        is_dit = is_dit_image_model(ckpt["source"], family=ckpt.get("family", ""), arch=ckpt.get("arch", ""))
+        if is_dit:
+            accel_mode = "none"
+            eff_sampler = "flow_match_euler"
+            eff_face_fix = False
+            if quality_profile != "manual":
+                if ckpt["source"] in DISTILLED_ZERO_CFG_REPOS:
+                    eff_cfg = 0.0
+                    eff_steps = 4 if "schnell" in ckpt["source"].lower() else 8
+                elif ckpt.get("family") == "FLUX":
+                    eff_cfg = 3.5
+                else:
+                    eff_cfg = 4.0
         if res_key == "custom": width, height = snap64(custom_w), snap64(custom_h)
         else: width, height = RESOLUTIONS.get(res_key, (1024, 1024))
         if cancel.is_set(): raise InterruptedError("Cancelado.")
@@ -267,7 +311,7 @@ def run_txt2img(ckpt_id, lora_id, lora_weight, quality_profile, res_key, num_ima
 
         stats = estimate_prompt_tokens(pipe, final_prompt, final_negative)
         token_badge = token_summary(stats, eff_cfg)
-        if stats["estimated"]: raise ValueError("Não foi possível contar tokens.")
+        if stats["estimated"] and not is_dit: raise ValueError("Não foi possível contar tokens.")
         if max(stats["pos"], stats["neg"] if eff_cfg > 1 else 0) > stats["max_tokens"]:
             raise ValueError(f"{token_badge}. Reduza o texto.")
         if cancel.is_set():
@@ -279,7 +323,7 @@ def run_txt2img(ckpt_id, lora_id, lora_weight, quality_profile, res_key, num_ima
         base_seed = seed_val if seed_val >= 0 else random.randint(0, 2**31-1)
         total = 3 if compare_lora else int(num_images)
         p_kwargs = build_prompt_kwargs(pipe, final_prompt, final_negative, eff_cfg)
-        if total > 1 and not compare_lora and "prompt" in p_kwargs:
+        if (not is_dit) and getattr(pipe, "unet", None) is not None and total > 1 and not compare_lora and "prompt" in p_kwargs:
             with torch.inference_mode():
                 pos, neg, pooled, neg_pooled = pipe.encode_prompt(**p_kwargs, do_classifier_free_guidance=eff_cfg > 1)
             p_kwargs = dict(prompt_embeds=pos, pooled_prompt_embeds=pooled)
@@ -303,10 +347,30 @@ def run_txt2img(ckpt_id, lora_id, lora_weight, quality_profile, res_key, num_ima
             pipe._interrupt = False
             step_cb = _make_step_callback(progress, i, total, eff_steps, t_img, "Imagem", cancel)
 
+            call_kw = dict(
+                width=width,
+                height=height,
+                num_inference_steps=eff_steps,
+                guidance_scale=eff_cfg,
+                generator=torch.Generator(device=ENGINE.device).manual_seed(cur_seed),
+                **p_kwargs,
+            )
+            if is_dit:
+                try:
+                    sig_p = inspect.signature(pipe.__call__).parameters
+                    has_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_p.values())
+                    if has_var or "callback_on_step_end" in sig_p:
+                        call_kw["callback_on_step_end"] = step_cb
+                    if "guidance_scale" not in sig_p and not has_var:
+                        call_kw.pop("guidance_scale", None)
+                except Exception:
+                    pass
+            else:
+                call_kw["callback_on_step_end"] = step_cb
+                call_kw["callback_on_step_end_tensor_inputs"] = []
+
             with torch.inference_mode():
-                out_pipe = pipe(width=width, height=height, num_inference_steps=eff_steps,
-                               guidance_scale=eff_cfg, generator=torch.Generator(device=ENGINE.device).manual_seed(cur_seed),
-                               callback_on_step_end=step_cb, callback_on_step_end_tensor_inputs=[], **p_kwargs)
+                out_pipe = pipe(**call_kw)
 
             if cancel.is_set() or getattr(pipe, "_interrupt", False):
                 ui_log("Interrompido no meio dos passos.")
@@ -415,7 +479,7 @@ def run_edit_inpaint(editor_val, edit_mode, ckpt_id, lora_id, lora_weight, promp
         prompt_raw = expand_wildcards(prompt.strip())
         prompt_en = translate_text_pt_en(prompt_raw) if translate_pt else prompt_raw
         neg_final = f"{negative_base}, {ANATOMY_NEGATIVE_BOOST}" if anatomy_boost else negative_base
-        _, ckpt, _, lora_msg = _prepare_model_and_lora(ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix))
+        _, ckpt, _, lora_msg = _prepare_model_and_lora(ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix), require_sdxl=True)
         base_prepared = prepare_sdxl_image(base_img, max_side=1024)
         w, h = base_prepared.size
         seed_val = int(seed) if seed is not None else -1
@@ -476,7 +540,7 @@ def run_ip_adapter_generation(ref_mode, ref_image, auto_crop, ip_scale, target_e
         prompt_raw = expand_wildcards(prompt.strip())
         prompt_en = translate_text_pt_en(prompt_raw) if translate_pt else prompt_raw
         neg_final = f"{negative_base}, {ANATOMY_NEGATIVE_BOOST}" if anatomy_boost else negative_base
-        pipe, ckpt, _, _ = _prepare_model_and_lora(ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix), keep_ip_adapter=True)
+        pipe, ckpt, _, _ = _prepare_model_and_lora(ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix), keep_ip_adapter=True, require_sdxl=True)
         ENGINE.ensure_ip_adapter(ref_mode, float(ip_scale))
         ref_pil = ref_image.convert("RGB")
         if ref_mode == "face" and auto_crop: ref_pil = auto_crop_reference_face(ref_pil)
@@ -560,7 +624,7 @@ def run_multi_subject_composer(scene_prompt, layout_mode, subject_a, subject_b, 
         t0 = time.time()
         progress(0.05, desc="Etapa 1/3: Base unificada...")
         yield [], "Etapa 1/3: Gerando layout base..."
-        pipe, ckpt, _, _ = _prepare_model_and_lora(ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix))
+        pipe, ckpt, _, _ = _prepare_model_and_lora(ckpt_id, lora_id, lora_weight, manual_accel, eff_sampler, bool(use_offload), bool(use_vae_fp16_fix), require_sdxl=True)
         pos_hint = {"left_right": f"On the left: {sa_en}. On the right: {sb_en}.",
                     "center_bg": f"Foreground center: {sa_en}. Background: {sb_en}.",
                     "top_bottom": f"Upper part: {sa_en}. Lower part: {sb_en}."}[layout_mode]

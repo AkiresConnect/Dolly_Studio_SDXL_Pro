@@ -1,4 +1,4 @@
-# studio_core.py — Core do Dolly Studio 5.1 (SDXL + Vídeo Unificado)
+# studio_core.py — Core do Dolly Studio 5.2 (Imagem Multi-Arquitetura + Vídeo Unificado)
 # Encoding: UTF-8
 from collections import deque
 import gc
@@ -39,7 +39,17 @@ from transformers import (
     CLIPVisionModelWithProjection,
 )
 
-from studio_download import DOWNLOADS, fetch, monitor, prepare_repo, repo_folder, repo_ready, report
+from studio_download import (
+    DOWNLOADS,
+    fetch,
+    generic_repo_folder,
+    monitor,
+    prepare_generic_repo,
+    prepare_repo,
+    repo_folder,
+    repo_ready,
+    report,
+)
 from studio_storage import create_batch_zip, save_output_image
 
 # Diretórios e constantes
@@ -354,22 +364,91 @@ def normalize_download(url: str) -> str:
     return url.replace("/blob/", "/resolve/", 1) if urlparse(url).hostname == "huggingface.co" else url
 
 
-def checkpoint_target(source: str) -> Path:
+DIT_IMAGE_FAMILIES = {"FLUX", "Krea 2", "Qwen Image", "Z-Image"}
+DIT_PIPELINE_MAP: Dict[str, str] = {
+    "black-forest-labs/FLUX.1-schnell": "FluxPipeline",
+    "black-forest-labs/FLUX.1-dev": "FluxPipeline",
+    "black-forest-labs/FLUX.2-klein-4B": "Flux2KleinPipeline",
+    "black-forest-labs/FLUX.2-dev": "Flux2Pipeline",
+    "black-forest-labs/FLUX.2": "Flux2Pipeline",
+    "krea/Krea-2-Turbo": "Krea2Pipeline",
+    "krea/Krea-2": "Krea2Pipeline",
+    "Qwen/Qwen-Image": "QwenImagePipeline",
+    "Qwen/Qwen-Image-2.1": "QwenImage21Pipeline",
+    "Tongyi-MAI/Z-Image-Turbo": "ZImagePipeline",
+}
+DIT_FAMILY_PIPELINES: Dict[str, str] = {
+    "FLUX": "FluxPipeline",
+    "Krea 2": "Krea2Pipeline",
+    "Qwen Image": "QwenImagePipeline",
+    "Z-Image": "ZImagePipeline",
+}
+DISTILLED_ZERO_CFG_REPOS = {
+    "black-forest-labs/FLUX.1-schnell",
+    "krea/Krea-2-Turbo",
+    "Tongyi-MAI/Z-Image-Turbo",
+}
+
+
+def is_dit_image_model(source: str = "", family: str = "", arch: str = "") -> bool:
+    if arch == "dit" or family in DIT_IMAGE_FAMILIES or source in DIT_PIPELINE_MAP:
+        return True
+    low = (source or "").lower()
+    return any(tag in low for tag in ("flux.", "flux-", "krea-2", "qwen-image", "z-image"))
+
+
+def checkpoint_target(source: str, arch: str = "") -> Path:
     if source.startswith("http"):
         directory = Path(weights_root()) / "checkpoints" if PERSIST_WEIGHTS else Path(CACHE_DIR)
         return directory / _build_safe_cache_filename(normalize_download(source))
     if os.path.isdir(source) or source.endswith(".safetensors") or os.path.isabs(source):
         return Path(source)
+    if is_dit_image_model(source, arch=arch):
+        return generic_repo_folder(source, weights_root(), subdir="image_hub")
     return repo_folder(source, weights_root())
 
 
-def cached_checkpoint(source: str) -> bool:
-    target = checkpoint_target(source)
+def cached_checkpoint(source: str, arch: str = "") -> bool:
+    target = checkpoint_target(source, arch=arch)
     if target.is_file():
         return target.stat().st_size > 0
     if target.is_dir():
         return (target / "model_index.json").is_file() if os.path.isdir(source) else repo_ready(target)
+    # Verifica também image_hub caso tenha sido baixado como repositório genérico
+    alt = generic_repo_folder(source, weights_root(), subdir="image_hub")
+    if alt != target and alt.is_dir() and repo_ready(alt):
+        return True
     return False
+
+
+def lora_target_path(source: str) -> Path:
+    src = (source or "").strip()
+    if src.startswith("http"):
+        clean = normalize_download(src)
+        dest_dir = os.path.join(DRIVE_OUTPUT_DIR, "pesos", "loras") if PERSIST_WEIGHTS else LORA_CACHE_DIR
+        return Path(dest_dir) / _build_safe_cache_filename(clean)
+    return Path(src)
+
+
+def cached_lora_file(source: str) -> bool:
+    src = (source or "").strip()
+    if not src:
+        return False
+    p = lora_target_path(src)
+    return p.is_file() and p.stat().st_size > 0
+
+
+def download_lora_asset(source: str, token: str = "", red_token: str = "") -> str:
+    """Pré-baixa um LoRA de imagem (URL Civitai/HF) para o cache em disco sem usar GPU."""
+    src = (source or "").strip()
+    if not src:
+        raise ValueError("Origem do LoRA vazia.")
+    if src.startswith("http"):
+        path = download_with_curl(src, LORA_CACHE_DIR, civitai_token=token, civitai_red_token=red_token)
+        return f"{os.path.getsize(path) / 1e6:.1f} MB em disco"
+    if os.path.isfile(src):
+        return f"{os.path.getsize(src) / 1e6:.1f} MB local"
+    raise ValueError("Arquivo local do LoRA não encontrado.")
 
 
 def download_with_curl(
@@ -411,24 +490,31 @@ def download_with_curl(
     return local_path
 
 
-def download_checkpoint(source: str, token: str = "", red_token: str = "") -> str:
-    """Baixa checkpoint apenas para disco sem ocupar a GPU."""
+def download_checkpoint(source: str, token: str = "", red_token: str = "", arch: str = "", family: str = "") -> str:
+    """Baixa modelo de imagem (SDXL/Pony ou DiT: FLUX/Krea 2/Qwen/Z-Image) apenas para disco sem ocupar a GPU."""
     if PERSIST_WEIGHTS and not os.path.isdir(os.path.dirname(DRIVE_OUTPUT_DIR)):
         raise RuntimeError("Monte o Drive ou desative PESOS_NO_DRIVE.")
+    use_dit = is_dit_image_model(source, family=family, arch=arch)
     if source.startswith("http"):
         path = download_with_curl(source, CACHE_DIR, token, red_token)
-        report("Validando checkpoint SDXL")
+        report("Validando checkpoint")
         info = inspect_safetensors_file(path)
-        if info["kind"] != "unknown" and (not info["compatible_sdxl"] or not info["kind"].startswith("checkpoint")):
+        if not use_dit and info["kind"] != "unknown" and (not info["compatible_sdxl"] or not info["kind"].startswith("checkpoint")):
             raise ValueError("Arquivo incompatível com checkpoint SDXL. " + info["summary"])
         return f"{os.path.getsize(path) / 1e9:.2f} GB em disco"
     if os.path.isabs(source) or source.endswith(".safetensors") or os.path.isdir(source):
-        if not cached_checkpoint(source):
+        if not cached_checkpoint(source, arch=arch):
             raise ValueError("Arquivo ou diretório local indisponível.")
         return "Arquivo local"
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", source):
         raise ValueError("Use um link direto ou o identificador autor/modelo do Hugging Face.")
-    folder = Path(prepare_repo(source, weights_root()))
+    if use_dit:
+        folder = Path(prepare_generic_repo(source, weights_root(), subdir="image_hub"))
+    else:
+        try:
+            folder = Path(prepare_repo(source, weights_root()))
+        except ValueError:
+            folder = Path(prepare_generic_repo(source, weights_root(), subdir="image_hub"))
     manifest = json.loads((folder / ".ready.json").read_text(encoding="utf-8"))
     return f"{sum(manifest.values()) / 1e9:.2f} GB em disco"
 
@@ -489,6 +575,14 @@ def infer_sdxl_family(
 ) -> str:
     combined = f"{base_model_hint or ''} {filename or ''}".lower()
     tags_low = " ".join(trigger_words or []).lower()
+    if any(k in combined for k in ("krea-2", "krea_2", "krea2", "krea 2")):
+        return "Krea 2"
+    if any(k in combined for k in ("qwen-image", "qwen_image", "qwenimage", "qwen image")):
+        return "Qwen Image"
+    if any(k in combined for k in ("z-image", "z_image", "zimage")):
+        return "Z-Image"
+    if any(k in combined for k in ("flux.1", "flux.2", "flux1", "flux2", "flux_1", "flux_2", "flux-dev", "flux-schnell", "bfl-flux")) or "flux" in (base_model_hint or "").lower():
+        return "FLUX"
     if any(k in combined for k in ("pony", "autismmix", "pdxl", "tponynai")) or "score_9" in tags_low:
         return "Pony"
     if any(k in combined for k in ("noobai", "noob_ai", "noob-xl", "noobxl", "vpred_noob")):
@@ -500,9 +594,6 @@ def infer_sdxl_family(
         for k in (
             "sd_xl_base",
             "sdxl",
-            "juggernaut",
-            "realvis",
-            "animagine",
             "dreamshaperxl",
             "protovision",
             "copax",
@@ -515,28 +606,22 @@ def infer_sdxl_family(
 
 def infer_video_family(keys: List[str], metadata: Dict) -> str:
     joined = " ".join(keys).lower()
-    base_model = metadata.get("ss_sd_model_name", "") or metadata.get("modelspec.base_model", "")
+    base_model = (
+        metadata.get("ss_sd_model_name", "")
+        or metadata.get("modelspec.base_model", "")
+        or metadata.get("ss_base_model_version", "")
+    )
     combined = f"{joined} {base_model}".lower()
-    if any(k in joined for k in ("transformer_blocks", "patch_embed", "time_embed")) and "wan" in combined:
-        return "Wan"
-    if "wan" in base_model.lower():
-        return "Wan"
-    if any(k in combined for k in ("cogvideo", "cog_video")):
-        return "CogVideoX"
+    if any(k in combined for k in ("minimax", "h3_video", "minimax-h3", "audio_proj_in")):
+        return "MiniMax H3"
+    if any(k in combined for k in ("wan2.2", "wan 2.2", "wan_2.2", "wan")):
+        return "Wan 2.2"
+    if any(k in joined for k in ("transformer_blocks", "patch_embed", "time_embed")) and "flux" not in combined and "krea" not in combined:
+        return "Wan 2.2"
     if any(k in combined for k in ("ltx", "cap_embedder")):
         return "LTX Video"
-    if any(k in combined for k in ("double_stream_blocks", "single_stream_blocks", "hunyuan")):
+    if any(k in combined for k in ("hunyuan",)) or ("double_stream_blocks" in joined and "single_stream_blocks" in joined and "flux" not in combined):
         return "HunyuanVideo"
-    if any(k in combined for k in ("krea", "krea_video")):
-        return "Krea"
-    if any(k in combined for k in ("minimax", "h3_video")):
-        return "MiniMax"
-    if any(k in combined for k in ("flux", "double_blocks", "single_blocks")):
-        return "FLUX"
-    if any(k in combined for k in ("qwen", "qwen_image")):
-        return "Qwen Image"
-    if any(k in combined for k in ("zimage", "z_image")):
-        return "Z-Image"
     return "Não identificada"
 
 
@@ -546,6 +631,7 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
         "size_mb": round(os.path.getsize(file_path) / (1024 * 1024), 1),
         "kind": "unknown",
         "compatible_sdxl": False,
+        "compatible_image": False,
         "family": "Não identificada",
         "has_clip_l": False,
         "has_clip_g": False,
@@ -568,6 +654,7 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
 
     info["base_model_hint"] = (
         meta.get("ss_sd_model_name")
+        or meta.get("modelspec.base_model")
         or meta.get("ss_base_model_version")
         or meta.get("modelspec.architecture")
         or ""
@@ -575,20 +662,7 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
     info["trigger_words"] = _extract_top_tags_from_metadata(meta)
     info["family"] = infer_sdxl_family(info["base_model_hint"], info["trigger_words"], os.path.basename(file_path))
     info["video_family"] = infer_video_family(keys, meta)
-    info["is_video_model"] = info["video_family"] != "Não identificada"
-
-    is_flux_or_dit = any(
-        k.startswith(("double_blocks.", "single_blocks.", "lora_transformer_", "transformer.single_transformer_blocks"))
-        or ".double_blocks." in k
-        or "joint_blocks." in k
-        or "cap_embedder." in k
-        for k in keys
-    )
-    if is_flux_or_dit:
-        info["kind"] = "incompatible_dit"
-        info["compatible_sdxl"] = False
-        info["summary"] = "Arquitetura FLUX/SD3/DiT detectada. Use a seção de Vídeo para adaptadores DiT."
-        return info
+    info["is_video_model"] = info["video_family"] != "Não identificada" and info["family"] not in DIT_IMAGE_FAMILIES
 
     is_lycoris = any((".hada_w" in k or ".lokr_w" in k or ".dora_scale" in k) for k in keys)
     is_lora = any(
@@ -597,10 +671,38 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
             or "lora_up" in k
             or "lora_A" in k
             or "lora_B" in k
-            or k.startswith(("lora_unet_", "lora_te1_", "lora_te2_", "lora_te_"))
+            or k.startswith(("lora_unet_", "lora_te1_", "lora_te2_", "lora_te_", "lora_transformer_"))
         )
         for k in keys
     )
+    is_flux_or_dit = any(
+        k.startswith(("double_blocks.", "single_blocks.", "lora_transformer_", "transformer.single_transformer_blocks", "transformer.transformer_blocks"))
+        or ".double_blocks." in k
+        or ".single_blocks." in k
+        or "joint_blocks." in k
+        or "cap_embedder." in k
+        for k in keys
+    )
+    if is_flux_or_dit:
+        if is_lora and not info["is_video_model"]:
+            if info["family"] not in DIT_IMAGE_FAMILIES:
+                info["family"] = "FLUX"
+            info["kind"] = "lora_dit_image"
+            info["compatible_sdxl"] = False
+            info["compatible_image"] = True
+            info["summary"] = f"LoRA DiT de Imagem válido ({info['size_mb']} MB | Família: {info['family']})."
+            return info
+        if is_lora and info["is_video_model"]:
+            info["kind"] = "lora_video"
+            info["compatible_sdxl"] = False
+            info["compatible_image"] = False
+            info["summary"] = f"LoRA de Vídeo detectado ({info['video_family']}). Cadastre em LoRAs de Vídeo."
+            return info
+        info["kind"] = "checkpoint_dit_image"
+        info["compatible_sdxl"] = False
+        info["compatible_image"] = not info["is_video_model"]
+        info["summary"] = f"Arquitetura DiT ({info['family'] if info['family'] != 'Não identificada' else 'FLUX/MMDiT'}) detectada."
+        return info
     has_base_unet = any(
         k.startswith(("model.diffusion_model.input_blocks.", "unet.down_blocks.")) and "lora" not in k
         for k in keys
@@ -629,11 +731,18 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
         if is_sdxl_lora:
             info["kind"] = "lora_sdxl"
             info["compatible_sdxl"] = True
+            info["compatible_image"] = True
             info["summary"] = f"LoRA SDXL válido ({info['size_mb']} MB | Família: {info['family']})."
+        elif info["family"] in DIT_IMAGE_FAMILIES:
+            info["kind"] = "lora_dit_image"
+            info["compatible_sdxl"] = False
+            info["compatible_image"] = True
+            info["summary"] = f"LoRA DiT de Imagem válido ({info['size_mb']} MB | Família: {info['family']})."
         elif info["is_video_model"]:
             info["kind"] = "lora_video"
             info["compatible_sdxl"] = False
-            info["summary"] = f"LoRA de Vídeo detectado ({info['video_family']}). Cadastre em Vídeo · Modelos e LoRAs."
+            info["compatible_image"] = False
+            info["summary"] = f"LoRA de Vídeo detectado ({info['video_family']}). Cadastre em LoRAs de Vídeo."
         else:
             info["kind"] = "lora_sd15"
             info["compatible_sdxl"] = False
@@ -662,6 +771,7 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
         info["has_clip_g"] = has_clip_g
         info["has_vae"] = has_vae
         info["compatible_sdxl"] = True
+        info["compatible_image"] = True
         if has_clip_l and has_clip_g:
             info["kind"] = "checkpoint_sdxl"
             info["summary"] = f"Checkpoint SDXL completo ({info['size_mb']} MB)."
@@ -694,14 +804,16 @@ class BaseEngine:
         return hasattr(self, "pipe") and self.pipe is not None
 
 
-# Studio Engine (SDXL)
+# Studio Engine (SDXL/Pony + Arquiteturas DiT de Imagem: FLUX, Krea 2, Qwen Image, Z-Image)
 class StudioEngine(BaseEngine):
     def __init__(self):
         super().__init__()
         self.device = "cpu" if self.dtype == torch.float32 else "cuda"
         self.recommended_offload = 0 < self.vram_gb <= 16.5
-        self.pipe: Optional[StableDiffusionXLPipeline] = None
+        self.pipe: Optional[Any] = None
         self.model_id: Optional[str] = None
+        self.model_arch: str = "sdxl"
+        self.model_family: str = "Pony"
         self.use_offload: bool = self.recommended_offload
         self.use_vae_fp16_fix: bool = False
         self.fp16_fix_vae = None
@@ -717,7 +829,7 @@ class StudioEngine(BaseEngine):
         self.civitai_token: str = os.environ.get("CIVITAI_TOKEN", "").strip()
         self.civitai_red_token: str = os.environ.get("CIVITAI_RED_TOKEN", "").strip()
         ui_log(
-            f"StudioEngine: {self.gpu_name} ({self.vram_gb:.1f}GB) | {self.dtype} | Offload: {self.recommended_offload}"
+            f"StudioEngine 5.2: {self.gpu_name} ({self.vram_gb:.1f}GB) | {self.dtype} | Offload: {self.recommended_offload}"
         )
 
     def set_civitai_token(self, token: str) -> str:
@@ -771,7 +883,7 @@ class StudioEngine(BaseEngine):
             f"GPU: {self.gpu_name} | Precisão: {str(self.dtype).replace('torch.', '')} | VAE: {vae_mode}\n"
             f"VRAM: {alloc:.2f} GB alocada / {res:.2f} GB reservada (Total: {self.vram_gb:.1f} GB)\n"
             f"{get_disk_usage_text()}\n"
-            f"Modelo SDXL ativo: {self.model_id or 'Nenhum (carrega sob demanda)'} | CPU Offload: {self.use_offload}\n"
+            f"Modelo Imagem ativo: {self.model_id or 'Nenhum (carrega sob demanda)'} [{self.model_family}] | CPU Offload: {self.use_offload}\n"
             f"Adaptadores/LoRA: {self.active_adapters_desc} (Camadas PEFT: {self.active_peft_layers})\n"
             f"IP-Adapter: {self.ip_adapter_mode or 'Descarregado'}\n"
             f"Civitai .com: {self._mask_token(tok_com)} | Civitai .red: {self._mask_token(tok_red)}\n"
@@ -828,6 +940,8 @@ class StudioEngine(BaseEngine):
                 del obj
                 setattr(self, attr, None)
         self.model_id = None
+        self.model_arch = "sdxl"
+        self.model_family = "Pony"
         self.active_lora_signature = None
         self.active_peft_layers = 0
         self.active_adapters_desc = "Nenhum"
@@ -837,7 +951,7 @@ class StudioEngine(BaseEngine):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         ui_log("StudioEngine: VRAM limpa.")
-        return "Modelos SDXL descarregados e VRAM limpa."
+        return "Modelos de Imagem descarregados e VRAM limpa."
 
     def _load_single_file_with_fallback(self, ckpt_path: str) -> StableDiffusionXLPipeline:
         meta_info = inspect_safetensors_file(ckpt_path)
@@ -895,20 +1009,31 @@ class StudioEngine(BaseEngine):
             raise
 
     def ensure_base_model(
-        self, model_id: str, use_offload: bool, use_vae_fp16_fix: bool = False
-    ) -> StableDiffusionXLPipeline:
+        self,
+        model_id: str,
+        use_offload: bool,
+        use_vae_fp16_fix: bool = False,
+        family: str = "Pony",
+        arch: str = "",
+        pipeline_class_name: str = "",
+    ) -> Any:
         self.claim_gpu()
-        eff_fp16_vae = bool(use_vae_fp16_fix) and (self.dtype == torch.float16)
+        use_dit = is_dit_image_model(model_id, family=family, arch=arch)
+        eff_arch = "dit" if use_dit else "sdxl"
+        eff_offload = bool(use_offload) or (use_dit and 0 < self.vram_gb < 28)
+        eff_fp16_vae = (not use_dit) and bool(use_vae_fp16_fix) and (self.dtype == torch.float16)
+
         if (
             self.pipe is not None
             and self.model_id == model_id
-            and self.use_offload == use_offload
+            and self.model_arch == eff_arch
+            and self.use_offload == eff_offload
             and self.use_vae_fp16_fix == eff_fp16_vae
         ):
             return self.pipe
 
         if DOWNLOADS.busy(model_id):
-            raise ValueError("Este checkpoint está na fila de downloads. Use um modelo disponível enquanto baixa.")
+            raise ValueError("Este modelo está na fila de pré-download. Use outro modelo disponível enquanto baixa.")
 
         if self.pipe is not None:
             del self.pipe
@@ -923,65 +1048,102 @@ class StudioEngine(BaseEngine):
                 torch.cuda.empty_cache()
 
         t0 = time.time()
-        ui_log(f"Carregando checkpoint base: {model_id} (CPU Offload={use_offload})")
-        if model_id.endswith(".safetensors") or model_id.startswith("http"):
-            ckpt_path = (
-                download_with_curl(
-                    model_id,
-                    CACHE_DIR,
-                    civitai_token=self.civitai_token,
-                    civitai_red_token=self.civitai_red_token,
-                )
-                if model_id.startswith("http")
-                else model_id
-            )
-            pipe = self._load_single_file_with_fallback(ckpt_path)
-        elif (
-            model_id in ("RunDiffusion/Juggernaut-XL-v9", "SG161222/RealVisXL_V4.0", "cagliostrolab/animagine-xl-3.1")
-            or os.path.isdir(model_id)
-            or cached_checkpoint(model_id)
-        ):
-            storage = CACHE_DIR
-            if PERSIST_WEIGHTS and not os.path.isdir(model_id):
-                if not os.path.isdir(os.path.dirname(DRIVE_OUTPUT_DIR)):
-                    raise RuntimeError("Drive de pesos não montado.")
-                storage = os.path.join(DRIVE_OUTPUT_DIR, "pesos")
-            local = model_id if os.path.isdir(model_id) else prepare_repo(model_id, storage)
-            pipe = StableDiffusionXLPipeline.from_pretrained(
-                local, torch_dtype=self.dtype, local_files_only=True, use_safetensors=True
-            )
-        else:
-            try:
-                pipe = StableDiffusionXLPipeline.from_pretrained(
-                    model_id, torch_dtype=self.dtype, variant="fp16", use_safetensors=True
-                )
-            except (OSError, ValueError):
-                pipe = StableDiffusionXLPipeline.from_pretrained(
-                    model_id, torch_dtype=self.dtype, use_safetensors=True
-                )
+        ui_log(f"Carregando modelo de imagem [{family} / {eff_arch.upper()}]: {model_id} (CPU Offload={eff_offload})")
 
-        self._apply_vae_optimizations(pipe, use_vae_fp16_fix=eff_fp16_vae)
-        if use_offload:
-            pipe.enable_model_cpu_offload()
+        if use_dit:
+            import diffusers as df
+
+            cls_name = (
+                pipeline_class_name
+                or DIT_PIPELINE_MAP.get(model_id)
+                or DIT_FAMILY_PIPELINES.get(family, "DiffusionPipeline")
+            )
+            pipe_cls = getattr(df, cls_name, None) or df.DiffusionPipeline
+            local_folder = generic_repo_folder(model_id, weights_root(), subdir="image_hub")
+            if os.path.isdir(model_id):
+                pipe = pipe_cls.from_pretrained(model_id, torch_dtype=self.dtype, local_files_only=True)
+            elif repo_ready(local_folder):
+                pipe = pipe_cls.from_pretrained(str(local_folder), torch_dtype=self.dtype, local_files_only=True)
+            else:
+                hub_cache = str(Path(weights_root()) / "image_hub")
+                os.makedirs(hub_cache, exist_ok=True)
+                pipe = pipe_cls.from_pretrained(model_id, torch_dtype=self.dtype, cache_dir=hub_cache)
+
+            if hasattr(pipe, "vae") and pipe.vae is not None:
+                if hasattr(pipe.vae, "enable_slicing"):
+                    pipe.vae.enable_slicing()
+                if hasattr(pipe.vae, "enable_tiling"):
+                    pipe.vae.enable_tiling()
+            if eff_offload and hasattr(pipe, "enable_model_cpu_offload") and self.device == "cuda":
+                pipe.enable_model_cpu_offload()
+            else:
+                report("Transferindo modelo para " + self.device.upper())
+                pipe.to(self.device)
         else:
-            report("Transferindo modelo para " + self.device.upper())
-            pipe.to(self.device)
+            if model_id.endswith(".safetensors") or model_id.startswith("http"):
+                ckpt_path = (
+                    download_with_curl(
+                        model_id,
+                        CACHE_DIR,
+                        civitai_token=self.civitai_token,
+                        civitai_red_token=self.civitai_red_token,
+                    )
+                    if model_id.startswith("http")
+                    else model_id
+                )
+                pipe = self._load_single_file_with_fallback(ckpt_path)
+            elif (
+                model_id == "Runware/pony-xl-v6-diffusers"
+                or os.path.isdir(model_id)
+                or cached_checkpoint(model_id)
+            ):
+                storage = CACHE_DIR
+                if PERSIST_WEIGHTS and not os.path.isdir(model_id):
+                    if not os.path.isdir(os.path.dirname(DRIVE_OUTPUT_DIR)):
+                        raise RuntimeError("Drive de pesos não montado.")
+                    storage = os.path.join(DRIVE_OUTPUT_DIR, "pesos")
+                if os.path.isdir(model_id):
+                    local = model_id
+                else:
+                    gen_alt = generic_repo_folder(model_id, storage, subdir="image_hub")
+                    local = str(gen_alt) if repo_ready(gen_alt) else prepare_repo(model_id, storage)
+                pipe = StableDiffusionXLPipeline.from_pretrained(
+                    local, torch_dtype=self.dtype, local_files_only=True, use_safetensors=True
+                )
+            else:
+                try:
+                    pipe = StableDiffusionXLPipeline.from_pretrained(
+                        model_id, torch_dtype=self.dtype, variant="fp16", use_safetensors=True
+                    )
+                except (OSError, ValueError):
+                    pipe = StableDiffusionXLPipeline.from_pretrained(
+                        model_id, torch_dtype=self.dtype, use_safetensors=True
+                    )
+
+            self._apply_vae_optimizations(pipe, use_vae_fp16_fix=eff_fp16_vae)
+            if eff_offload:
+                pipe.enable_model_cpu_offload()
+            else:
+                report("Transferindo modelo para " + self.device.upper())
+                pipe.to(self.device)
 
         self.pipe = pipe
-        self.scheduler_base = dict(pipe.scheduler.config)
+        self.scheduler_base = dict(pipe.scheduler.config) if getattr(pipe, "scheduler", None) is not None else {}
         self.model_id = model_id
-        self.use_offload = use_offload
-        self.use_vae_fp16_fix = eff_fp16_vae and pipe.vae is self.fp16_fix_vae
+        self.model_arch = eff_arch
+        self.model_family = family or ("FLUX" if use_dit else "Pony")
+        self.use_offload = eff_offload
+        self.use_vae_fp16_fix = eff_fp16_vae and getattr(pipe, "vae", None) is self.fp16_fix_vae
         self.active_sampler = None
         self.active_lora_signature = None
         self.active_peft_layers = 0
         self.active_adapters_desc = "Nenhum"
         self.ip_adapter_mode = None
-        ui_log(f"Checkpoint pronto em {time.time() - t0:.1f}s.")
+        ui_log(f"Modelo pronto em {time.time() - t0:.1f}s.")
         return pipe
 
     def apply_scheduler(self, sampler_key: str):
-        if self.pipe is None or self.active_sampler == sampler_key:
+        if self.pipe is None or self.model_arch != "sdxl" or self.active_sampler == sampler_key:
             return
         cfg = dict(self.scheduler_base)
         if sampler_key == "dpmpp_2m_karras":
@@ -1001,10 +1163,10 @@ class StudioEngine(BaseEngine):
         self.active_sampler = sampler_key
 
     def _count_active_peft_layers(self, adapter_name: Optional[str] = None) -> Dict[str, int]:
-        counts = {"unet": 0, "te1": 0, "te2": 0, "total": 0}
+        counts = {"unet": 0, "transformer": 0, "te1": 0, "te2": 0, "total": 0}
         if self.pipe is None:
             return counts
-        comp_map = (("unet", "unet"), ("text_encoder", "te1"), ("text_encoder_2", "te2"))
+        comp_map = (("unet", "unet"), ("transformer", "transformer"), ("text_encoder", "te1"), ("text_encoder_2", "te2"))
         for attr_name, key_name in comp_map:
             comp = getattr(self.pipe, attr_name, None)
             if comp is None:
@@ -1024,7 +1186,7 @@ class StudioEngine(BaseEngine):
         if self.pipe is None:
             raise RuntimeError("Carregue o modelo primeiro.")
         specs = []
-        if accel_mode in ("lightning_4", "lightning_8"):
+        if self.model_arch == "sdxl" and accel_mode in ("lightning_4", "lightning_8"):
             steps = accel_mode[-1]
             specs.append(("lightning", accel_mode, 1.0, f"Lightning {steps}p"))
         if custom_lora:
@@ -1061,14 +1223,19 @@ class StudioEngine(BaseEngine):
                         info = inspect_safetensors_file(path)
                         if info["kind"].startswith("checkpoint"):
                             raise ValueError(f"{name} é um checkpoint. Selecione um LoRA.")
-                        if not info["compatible_sdxl"] and info["kind"] != "unknown":
-                            raise ValueError(f"{name} · {info['summary']}")
+                        if self.model_arch == "sdxl":
+                            if not info["compatible_sdxl"] and info["kind"] != "unknown":
+                                raise ValueError(f"{name} · {info['summary']}")
+                        else:
+                            if info["kind"] in ("lora_sdxl", "lora_sd15", "lora_video"):
+                                raise ValueError(f"{name} é incompatível com arquitetura {self.model_family} ({info['summary']}).")
                     report(f"Aplicando LoRA · {name}")
                     self.pipe.load_lora_weights(path, adapter_name=key)
                     counts = self._count_active_peft_layers(key)
-                    if not counts["total"] and key not in self.pipe.get_active_adapters():
+                    active_list = self.pipe.get_active_adapters() if hasattr(self.pipe, "get_active_adapters") else []
+                    if not counts["total"] and key not in active_list:
                         raise ValueError(f"{name} não ativou nenhuma camada PEFT.")
-                    ui_log(f"{name} · UNet {counts['unet']} · CLIP {counts['te1'] + counts['te2']}")
+                    ui_log(f"{name} · UNet/DiT {counts['unet'] + counts['transformer']} · Text {counts['te1'] + counts['te2']}")
                 self.active_peft_layers = self._count_active_peft_layers()["total"] if names else 0
             if names:
                 self.pipe.set_adapters(names, adapter_weights=list(weights))
@@ -1170,7 +1337,8 @@ def _chunk_ids(tokenizer, text: str, max_chunks: int) -> List[List[int]]:
 
 def estimate_prompt_tokens(pipe, prompt: str, negative_prompt: str = "") -> Dict[str, Any]:
     p, n = (prompt or "").strip(), (negative_prompt or "").strip()
-    if pipe is not None and hasattr(pipe, "tokenizer") and hasattr(pipe, "tokenizer_2"):
+    is_sdxl = pipe is not None and getattr(pipe, "unet", None) is not None and hasattr(pipe, "tokenizer_2")
+    if is_sdxl and hasattr(pipe, "tokenizer"):
         try:
             pos_tok = max(
                 len(pipe.tokenizer(p, add_special_tokens=False, truncation=False).input_ids),
@@ -1190,11 +1358,26 @@ def estimate_prompt_tokens(pipe, prompt: str, negative_prompt: str = "") -> Dict
             }
         except Exception:
             pass
+    if pipe is not None and getattr(pipe, "unet", None) is None:
+        tok = getattr(pipe, "tokenizer_2", None) or getattr(pipe, "tokenizer", None)
+        if tok is not None and callable(tok):
+            try:
+                pos_tok = len(tok(p, add_special_tokens=False, truncation=False).input_ids)
+                neg_tok = len(tok(n, add_special_tokens=False, truncation=False).input_ids)
+                return {
+                    "estimated": False,
+                    "pos": pos_tok,
+                    "neg": neg_tok,
+                    "chunks": max(1, math.ceil(max(pos_tok, 1) / 128)),
+                    "max_tokens": 512,
+                }
+            except Exception:
+                pass
     pos_est = int(len(p.replace(",", " , ").split()) * 1.15) if p else 0
     neg_est = int(len(n.replace(",", " , ").split()) * 1.15) if n else 0
     chunks = min(max(math.ceil(max(pos_est, neg_est, 1) / 75), 1), MAX_PROMPT_CHUNKS)
     return {
-        "estimated": True,
+        "estimated": pipe is None,
         "pos": pos_est,
         "neg": neg_est,
         "chunks": chunks,
@@ -1203,9 +1386,21 @@ def estimate_prompt_tokens(pipe, prompt: str, negative_prompt: str = "") -> Dict
 
 
 def build_prompt_kwargs(pipe, prompt: str, negative_prompt: str, cfg: float) -> Dict[str, Any]:
-    """Codifica prompts longos (até 600 tokens / 8 blocos CLIP) em lote por encoder com suporte a CPU Offload."""
+    """Codifica prompts longos (até 600 tokens / 8 blocos CLIP no SDXL) ou retorna prompt nativo em pipelines DiT."""
     prompt = (prompt or "").strip()
     negative_prompt = (negative_prompt or "").strip()
+    if getattr(pipe, "unet", None) is None:
+        import inspect as _insp
+        try:
+            sig_params = _insp.signature(pipe.__call__).parameters
+            has_var_kw = any(p.kind == _insp.Parameter.VAR_KEYWORD for p in sig_params.values())
+            accepts_neg = has_var_kw or ("negative_prompt" in sig_params)
+        except Exception:
+            accepts_neg = False
+        kw: Dict[str, Any] = {"prompt": prompt}
+        if accepts_neg and negative_prompt and float(cfg) > 1.0:
+            kw["negative_prompt"] = negative_prompt
+        return kw
 
     try:
         n1 = len(pipe.tokenizer(prompt, add_special_tokens=False, truncation=False).input_ids)

@@ -143,6 +143,10 @@ def repo_folder(repo, cache):
     return Path(cache) / "sdxl" / repo.replace("/", "--")
 
 
+def generic_repo_folder(repo, cache, subdir="hub"):
+    return Path(cache) / subdir / repo.replace("/", "--")
+
+
 def repo_ready(folder):
     marker = Path(folder) / ".ready.json"
     try:
@@ -156,6 +160,132 @@ def prepare_repo(repo, cache):
     folder = repo_folder(repo, cache)
     with resource_lock(folder), requests.Session() as session:
         return _prepare_repo(repo, folder, session)
+
+
+def prepare_generic_repo(repo, cache, subdir="hub", exclude_prefixes=()):
+    """Pré-baixa repositórios Diffusers modernos (DiT de Imagem ou Modelos de Vídeo) com retomada HTTP."""
+    folder = generic_repo_folder(repo, cache, subdir=subdir)
+    with resource_lock(folder), requests.Session() as session:
+        return _prepare_generic_repo(repo, folder, session, tuple(exclude_prefixes or ()))
+
+
+def _hf_headers():
+    tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
+def _prepare_generic_repo(repo, folder, session, exclude_prefixes=()):
+    from concurrent.futures import as_completed
+
+    marker = folder / ".ready.json"
+    if repo_ready(folder):
+        report("Modelo em cache · componentes locais")
+        return str(folder)
+
+    headers = _hf_headers()
+    report(f"Consultando arquivos · {repo}")
+    resp = session.get(
+        f"https://huggingface.co/api/models/{repo}",
+        params={"blobs": "true"},
+        headers=headers,
+        timeout=(10, 30),
+    )
+    resp.raise_for_status()
+    info = resp.json()
+    siblings = info.get("siblings") or []
+
+    skip_Prefixes = (
+        ".git",
+        "assets/",
+        "images/",
+        "examples/",
+        "scripts/",
+        "docs/",
+        *exclude_prefixes,
+    )
+    skip_exts = (".md", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".pdf", ".svg")
+    valid_exts = (".json", ".txt", ".model", ".tiktoken", ".yaml", ".yml", ".py", ".safetensors")
+
+    all_names = {s["rfilename"] for s in siblings}
+    plan = []
+    manifest = {}
+    for item in siblings:
+        rfile = item["rfilename"]
+        low = rfile.lower()
+        if rfile.startswith(skip_Prefixes) or low.endswith(skip_exts) or rfile == ".gitattributes":
+            continue
+        if not low.endswith(valid_exts):
+            continue
+        # Se existir variante .fp16.safetensors equivalente na mesma pasta, evita duplicar fp32
+        if low.endswith(".safetensors") and not low.endswith(".fp16.safetensors"):
+            fp16_alt = rfile[:-12] + ".fp16.safetensors"
+            if fp16_alt in all_names:
+                continue
+        size = int(item.get("size") or 0)
+        plan.append((rfile, size, (item.get("lfs") or {}).get("sha256")))
+        manifest[rfile] = size
+
+    if not plan:
+        raise ValueError(f"{repo} · nenhum componente compatível encontrado.")
+
+    rev = info.get("sha") or "main"
+
+    def transfer(rfile, size, digest, connection):
+        label = rfile.split("/")[0]
+        fetch(
+            f"https://huggingface.co/{repo}/resolve/{rev}/{rfile}",
+            folder / rfile,
+            label,
+            size,
+            digest,
+            headers=headers,
+            client=connection,
+        )
+
+    for rfile, size, digest in plan:
+        if not rfile.endswith(".safetensors"):
+            report(f"Configuração · {rfile}")
+            transfer(rfile, size, digest, session)
+
+    job = getattr(_ctx, "job", None)
+    abort = threading.Event()
+    progress_lock = threading.Lock()
+    amounts = {}
+    big = sorted([p for p in plan if p[0].endswith(".safetensors")], key=lambda p: -p[1])
+    total = max(sum(p[1] for p in big), 1)
+
+    def download_one(rfile, size, digest):
+        def notify(msg, fraction):
+            if abort.is_set():
+                raise InterruptedError("Outra transferência falhou.")
+            if not job:
+                return
+            with progress_lock:
+                if fraction is not None:
+                    amounts[rfile] = size * fraction
+                done = sum(amounts.values())
+                job[1](f"{done/1e9:.2f}/{total/1e9:.2f} GB · {msg}", done / total)
+
+        cancel = job[0] if job else abort
+        with monitor(cancel, notify), requests.Session() as connection:
+            report(f"Baixando {rfile.split('/')[0]}")
+            transfer(rfile, size, digest, connection)
+            report(f"{rfile.split('/')[0]} pronto", 1)
+
+    if big:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = [pool.submit(download_one, rf, sz, dg) for rf, sz, dg in big]
+            try:
+                for future in as_completed(tasks):
+                    future.result()
+            finally:
+                abort.set()
+
+    folder.mkdir(parents=True, exist_ok=True)
+    temp = marker.with_suffix(".tmp")
+    temp.write_text(json.dumps(manifest), encoding="utf-8")
+    os.replace(temp, marker)
+    return str(folder)
 
 
 def _prepare_repo(repo, folder, session):

@@ -1,0 +1,11 @@
+dragon
+unicorn
+phoenix
+griffin
+pegasus
+hydra
+cerberus
+chimera
+basilisk
+wyvern
+kirin

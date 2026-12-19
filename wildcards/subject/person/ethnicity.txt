@@ -1,0 +1,8 @@
+caucasian
+asian
+african
+latino
+middle eastern
+indian
+pacific islander
+mixed race

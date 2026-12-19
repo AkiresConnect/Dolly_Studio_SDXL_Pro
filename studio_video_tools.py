@@ -80,10 +80,16 @@ def encode_copy(
         str(path),
         "-vf",
         ",".join(filters),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
         "-pix_fmt",
         "yuv420p",
         "-c:v",
         "libx264",
+        "-c:a",
+        "aac",
         "-preset",
         "medium",
         "-crf",
@@ -476,7 +482,7 @@ def tools_tab(shared: Dict[str, Any], result_video):
             cmp_videos = gr.Files(label="Vídeos para Comparar", file_types=[".mp4"], file_count="multiple")
             cmp_labels = gr.Textbox(
                 label="Rótulos (opcional, separados por vírgula)",
-                placeholder="Wan 5B, LTX 0.9.5, CogVideoX 5B",
+                placeholder="Wan 2.2 5B, MiniMax H3, Wan 2.2 14B",
             )
             cmp_btn = gr.Button("📐 Criar Grid MP4")
             cmp_out = gr.Video(label="Grid de Comparação")

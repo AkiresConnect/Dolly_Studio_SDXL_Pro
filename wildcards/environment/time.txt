@@ -1,0 +1,15 @@
+dawn
+sunrise
+morning
+midday
+afternoon
+golden hour
+sunset
+dusk
+twilight
+blue hour
+night
+midnight
+witching hour
+early morning
+late night

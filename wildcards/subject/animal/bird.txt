@@ -1,0 +1,13 @@
+eagle
+hawk
+owl
+parrot
+penguin
+swan
+flamingo
+peacock
+crow
+raven
+sparrow
+hummingbird
+phoenix

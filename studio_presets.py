@@ -219,6 +219,10 @@ ENVIRONMENT_PRESETS: Dict[str, str] = {
 }
 
 FAMILY_QUALITY_PREFIX: Dict[str, Tuple[str, str]] = {
+    "Pony": (
+        "score_9, score_8_up, score_7_up",
+        "score_6, score_5, score_4, worst quality, low quality",
+    ),
     "SDXL 1.0": ("", ""),
     "Illustrious": (
         "masterpiece, best quality, very aesthetic, absurdres",
@@ -228,10 +232,10 @@ FAMILY_QUALITY_PREFIX: Dict[str, Tuple[str, str]] = {
         "masterpiece, best quality, newest, absurdres",
         "lowres, worst quality, bad quality, bad anatomy",
     ),
-    "Pony": (
-        "score_9, score_8_up, score_7_up",
-        "score_6, score_5, score_4, worst quality, low quality",
-    ),
+    "FLUX": ("", ""),
+    "Krea 2": ("", ""),
+    "Qwen Image": ("", ""),
+    "Z-Image": ("", ""),
 }
 
 

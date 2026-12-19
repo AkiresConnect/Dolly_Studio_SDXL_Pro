@@ -1,0 +1,25 @@
+camera pans left
+camera pans right
+camera tilts up
+camera tilts down
+camera zooms in
+camera zooms out
+camera tracks forward
+camera tracks backward
+camera orbits subject
+camera dollies left
+camera dollies right
+camera cranes up
+camera cranes down
+handheld shake
+steady cam
+drone shot
+aerial view
+fpv drone
+timelapse
+slow motion
+speed ramp
+whip pan
+snap zoom
+focus pull
+rack focus
