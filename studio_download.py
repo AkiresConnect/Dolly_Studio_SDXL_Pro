@@ -18,11 +18,12 @@ _ctx = threading.local()
 
 @contextmanager
 def monitor(cancel, notify):
+    previous = getattr(_ctx, "job", None)
     _ctx.job = cancel, notify
     try:
         yield
     finally:
-        _ctx.job = None
+        _ctx.job = previous
 
 
 def report(message=None, fraction=None):
@@ -135,7 +136,9 @@ def _fetch(url, target, label, size, digest, headers, client):
             if attempt == 2:
                 raise RuntimeError(f"{label} · falha após 3 tentativas ({type(exc).__name__}).") from None
             report(f"Conexão interrompida · retomando {label}")
-            time.sleep(1 + attempt)
+            for _ in range(10 * (1 + attempt)):
+                report()
+                time.sleep(.1)
     raise RuntimeError(f"Não foi possível retomar {label}.")
 
 
@@ -174,7 +177,35 @@ def _hf_headers():
     return {"Authorization": f"Bearer {tok}"} if tok else {}
 
 
-def _prepare_generic_repo(repo, folder, session, exclude_prefixes=()):
+def check_hub_access(repo, filename="model_index.json"):
+    """Confere um arquivo protegido sem transferir pesos ou expor o token."""
+    import re
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        raise ValueError("Identificador de repositório inválido.")
+    report("Verificando acesso a " + repo)
+    headers = _hf_headers()
+    try:
+        with requests.get(f"https://huggingface.co/{repo}/resolve/main/{filename}",
+                          headers=headers, stream=True, timeout=(6, 12)) as response:
+            status = response.status_code
+    except requests.RequestException:
+        raise ValueError("Falha de conexão com Hugging Face. Verifique a rede e tente novamente.") from None
+    if status in (401, 403):
+        reason = "Confirme a permissão do token e da conta" if headers else "Cadastre HF_TOKEN nos Secrets do Colab e autorize o notebook"
+        raise ValueError(f"HTTP {status} · {reason}. Solicite ou aceite o acesso em https://huggingface.co/{repo}.")
+    if status >= 400:
+        raise ValueError(f"HTTP {status} · Confira o repositório e o arquivo {filename} em https://huggingface.co/{repo}.")
+    report()
+    return "Acesso confirmado · " + repo
+
+
+def inspect_repo(repo, cache, exclude_prefixes=()):
+    folder = generic_repo_folder(repo, cache, subdir="video_hub")
+    with requests.Session() as session:
+        return _prepare_generic_repo(repo, folder, session, exclude_prefixes, inspect_only=True)
+
+
+def _prepare_generic_repo(repo, folder, session, exclude_prefixes=(), inspect_only=False):
     from concurrent.futures import as_completed
 
     marker = folder / ".ready.json"
@@ -182,6 +213,8 @@ def _prepare_generic_repo(repo, folder, session, exclude_prefixes=()):
         report("Modelo em cache · componentes locais")
         return str(folder)
 
+    if inspect_only or repo == "MiniMaxAI/MiniMax-H3" or repo.startswith("Wan-AI/") or folder.parent.name == "image_hub":
+        check_hub_access(repo)
     headers = _hf_headers()
     report(f"Consultando arquivos · {repo}")
     resp = session.get(
@@ -204,7 +237,7 @@ def _prepare_generic_repo(repo, folder, session, exclude_prefixes=()):
         *exclude_prefixes,
     )
     skip_exts = (".md", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".pdf", ".svg")
-    valid_exts = (".json", ".txt", ".model", ".tiktoken", ".yaml", ".yml", ".py", ".safetensors")
+    valid_exts = (".json", ".txt", ".model", ".tiktoken", ".jinja", ".vocab", ".yaml", ".yml", ".py", ".safetensors")
 
     all_names = {s["rfilename"] for s in siblings}
     plan = []
@@ -216,11 +249,11 @@ def _prepare_generic_repo(repo, folder, session, exclude_prefixes=()):
             continue
         if not low.endswith(valid_exts):
             continue
-        # Se existir variante .fp16.safetensors equivalente na mesma pasta, evita duplicar fp32
-        if low.endswith(".safetensors") and not low.endswith(".fp16.safetensors"):
-            fp16_alt = rfile[:-12] + ".fp16.safetensors"
-            if fp16_alt in all_names:
-                continue
+        # O carregador local usa os nomes padrão, sem variant="fp16".
+        if low.endswith(".fp16.safetensors") and rfile.replace(".fp16.", ".") in all_names:
+            continue
+        if Path(rfile).is_absolute() or ".." in Path(rfile).parts:
+            raise ValueError("Caminho inválido no catálogo do modelo.")
         size = int(item.get("size") or 0)
         plan.append((rfile, size, (item.get("lfs") or {}).get("sha256")))
         manifest[rfile] = size
@@ -229,6 +262,39 @@ def _prepare_generic_repo(repo, folder, session, exclude_prefixes=()):
         raise ValueError(f"{repo} · nenhum componente compatível encontrado.")
 
     rev = info.get("sha") or "main"
+
+    folder.mkdir(parents=True, exist_ok=True)
+    if repo == "MiniMaxAI/MiniMax-H3":
+        required = ("text_encoder/", "transformer/", "vae/", "audio_vae/")
+        if not all(any(n.startswith(part) and n.endswith(".safetensors") for n in manifest) for part in required):
+            raise ValueError("O repositório não contém todos os componentes do MiniMax H3.")
+    # Reaproveita arquivos da carga automática da 5.2 quando a revisão e o tamanho coincidem.
+    from huggingface_hub import try_to_load_from_cache
+    missing = 0
+    for name, size, _ in plan:
+        report()
+        dest = folder / name
+        if dest.is_file() and dest.stat().st_size == size:
+            continue
+        for cache in (() if inspect_only else (str(folder.parent), None)):
+            hit = try_to_load_from_cache(repo, name, revision=rev, cache_dir=cache)
+            if isinstance(hit, str) and Path(hit).stat().st_size == size and not dest.exists():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(Path(hit).resolve(), dest)
+                    break
+                except OSError:
+                    pass
+        if not dest.is_file() or dest.stat().st_size != size:
+            part = dest.with_name(dest.name + ".part")
+            missing += max(0, size - (part.stat().st_size if part.exists() else 0))
+    free = shutil.disk_usage(folder).free
+    if inspect_only:
+        notice = " · espaço insuficiente" if missing + 2**31 > free else ""
+        return f"Até {missing/2**30:.1f} GiB para baixar · {free/2**30:.1f} GiB livres em disco{notice}"
+    if missing + 2**31 > free:
+        raise ValueError(f"Disco insuficiente. Faltam baixar {missing/2**30:.1f} GiB e há {free/2**30:.1f} GiB livres. Reserve mais 2 GiB.")
+    report(f"{repo} · baixar {missing/2**30:.1f} GiB · disco livre {free/2**30:.1f} GiB")
 
     def transfer(rfile, size, digest, connection):
         label = rfile.split("/")[0]
@@ -294,7 +360,7 @@ def _prepare_repo(repo, folder, session):
         report("Modelo em cache · componentes locais")
         return str(folder)
     report(f"Consultando arquivos · {repo}")
-    resp = session.get(f"https://huggingface.co/api/models/{repo}", params={"blobs":"true"}, timeout=(10, 25))
+    resp = session.get(f"https://huggingface.co/api/models/{repo}", params={"blobs":"true"}, headers=_hf_headers(), timeout=(10, 25))
     resp.raise_for_status()
     info = resp.json()
     files = {i["rfilename"]: i for i in info["siblings"]}
@@ -316,7 +382,7 @@ def _prepare_repo(repo, folder, session):
     def transfer(src, dst, connection):
         item = files[src]
         label = src.split("/")[0]
-        fetch(f"https://huggingface.co/{repo}/resolve/{info['sha']}/{src}", folder / dst, label, item["size"], (item.get("lfs") or {}).get("sha256"), client=connection)
+        fetch(f"https://huggingface.co/{repo}/resolve/{info['sha']}/{src}", folder / dst, label, item["size"], (item.get("lfs") or {}).get("sha256"), headers=_hf_headers(), client=connection)
     for src, dst in plan:
         if not dst.endswith(".safetensors"):
             report(f"Configuração · {src}")
@@ -384,6 +450,11 @@ class DownloadQueue:
                 job["state"] = "Cancelando"
                 if job["start"] is None:
                     job.update(state="Cancelado", end=time.monotonic())
+
+    def cancel_all(self):
+        with self.lock:
+            for key in self.jobs:
+                self.cancel(key)
 
     def snapshot(self):
         with self.lock:

@@ -1,12 +1,17 @@
-"""Interface otimizada da Aba Vídeo V5.2 — Foco em Wan 2.2 e MiniMax H3, pré-carga no topo, LoRAs agrupadas/editáveis e Prompt Final editável."""
+"""Interface otimizada da Aba Vídeo V5.3 — Foco em Wan 2.2 e MiniMax H3, pré-carga no topo, LoRAs agrupadas/editáveis e Prompt Final editável."""
 from pathlib import Path
 from typing import Any, List, Optional
 
 import gradio as gr
+import torch
 import imageio.v2 as io
 from PIL import Image
 
-from studio_core import translate_text_pt_en
+from studio_core import translate_text_pt_en, start_job, finish_job
+from studio_download import monitor, report, inspect_repo
+from studio_core import weights_root
+from studio_guard import choose_plan
+from studio_video_core import cached_video_model, resolve
 from studio_library import LIBRARY, VIDEO_LORA_GROUP_CHOICES
 from studio_video_core import (
     ENABLE_8BIT_QUANTIZATION,
@@ -33,6 +38,7 @@ from studio_video_pipelines import (
     build_video_preview_prompt,
     build_video_structured_prompt,
     check,
+    spec as dimensions_for,
     interrupt,
     listing,
     pick,
@@ -55,22 +61,49 @@ from studio_wildcards import WILDCARD_MANAGER, expand_wildcards, insert_wildcard
 
 
 # ============================================================
-# FUNÇÕES AUXILIARES DA ABA VÍDEO V5.2
+# FUNÇÕES AUXILIARES DA ABA VÍDEO V5.3
 # ============================================================
 
-def preload(name: str, image: Optional[str], profile_key: str = "standard_5s"):
+def forecast(name, image, profile, layout, duration):
+    try:
+        resolve(name, bool(image))
+        spec = get_model_spec(name)
+        w, h, frames, _, fps = dimensions_for(name, profile, layout, None, duration)
+        loaded = VIDEO_ENGINE.pipe is not None and VIDEO_ENGINE.model_key == name
+        _, plan = choose_plan(spec, w, h, frames, loaded)
+        status = "Pesos locais" if loaded or cached_video_model(name) else inspect_repo(spec.repo_id, weights_root(), spec.exclude_download_prefixes)
+        return f"**{w}×{h} · {frames} quadros · {frames/fps:.1f}s** · {status}  \n{plan}"
+    except Exception as exc:
+        return f"Verificação interrompida · {exc}"
+
+
+def preload(name: str, image: Optional[str], profile_key: str = "standard_5s",
+            automatic: bool = True, request: gr.Request = None, progress: gr.Progress = gr.Progress()):
     spec = get_model_spec(name)
-    VIDEO_ENGINE.load_model(name, bool(image))
-    label = spec.display_name if spec else name
-    mode_txt = (
-        "**Texto + Keyframes (T2VA / FL2VA)**"
-        if (spec and spec.is_modular)
-        else ("**Imagem → Vídeo**" if image else "**Texto → Vídeo**")
-    )
-    return (
-        f"✅ **{label}** pré-carregado na GPU para {mode_txt}.",
-        format_vram_markdown(name, profile_key),
-    )
+    session = getattr(request, "session_hash", None)
+    event = start_job(session)
+    try:
+        with monitor(event, lambda msg, frac: progress(frac if frac is not None else 0, desc=msg)):
+            w, h, frames, _, _ = dimensions_for(name, profile_key, "Automático", None, 0)
+            low, _ = choose_plan(spec, w, h, frames)
+            if VIDEO_ENGINE.pipe is None or VIDEO_ENGINE.model_key != name:
+                VIDEO_ENGINE.economical = bool(automatic and low)
+            for attempt in range(2):
+                report()
+                try:
+                    VIDEO_ENGINE.load_model(name, bool(image))
+                    report()
+                    return f"**{spec.display_name}** pronto.", format_vram_markdown(name, profile_key)
+                except (MemoryError, torch.cuda.OutOfMemoryError):
+                    if attempt or not automatic or VIDEO_ENGINE.economical:
+                        raise gr.Error("Memória insuficiente para a pré-carga. Pesos preservados em disco.") from None
+                release()
+                VIDEO_ENGINE.economical = True
+    except InterruptedError:
+        release()
+        return "Pré-carga interrompida.", format_vram_markdown(name, profile_key)
+    finally:
+        finish_job(session, event)
 
 
 def unload_video_gpu(name: str, profile_key: str = "standard_5s"):
@@ -142,9 +175,12 @@ def filters(
     spec = get_model_spec(key)
     mode = "Imagem" if path else "Texto"
     lora_items = [("Nenhum", "none"), *get_choices_for_model(key, mode, group=group_filter or "Todos")]
+    compatible = {k: label for label, k in get_choices_for_model(key, mode)}
     valid_keys = {k for _, k in lora_items}
 
     def _upd(val):
+        if val in compatible and val not in valid_keys:
+            return gr.update(choices=[*lora_items, (compatible[val], val)], value=val)
         kept = val if (val and val in valid_keys) else "none"
         return gr.update(choices=lora_items, value=kept)
 
@@ -245,21 +281,17 @@ def save_quick_lora_editor(
         scope="both" if existing.get("type") == "both" else "video",
         notes=existing.get("notes", ""),
     )
-    modality = "Imagem" if img_path else "Texto"
-    grp_choices = ["Todos", *get_all_video_lora_groups()]
-    eff_grp = group_filter if group_filter in grp_choices else "Todos"
-    lora_items = [("Nenhum", "none"), *get_choices_for_model(active_model, modality, group=eff_grp)]
-    valid = {k for _, k in lora_items}
-    _, hint1 = get_video_lora_hint(saved_key)
+    updates = filters(active_model, img_path, "standard_5s", group_filter, saved_key, l2, l3)
+    _, hint1 = get_video_lora_hint(updates[3]["value"])
     return (
-        gr.update(choices=grp_choices, value=eff_grp),
-        gr.update(choices=lora_items, value=saved_key if saved_key in valid else "none"),
-        gr.update(choices=lora_items, value=l2 if l2 in valid else "none"),
-        gr.update(choices=lora_items, value=l3 if l3 in valid else "none"),
+        *updates[2:],
         float(default_weight),
         hint1,
         f"✅ LoRA **`{saved_key}`** atualizado (`{family}` · Grupo `{group}` · `{mode}`).",
     )
+
+
+TEMPLATE_PLACEHOLDER = ("📋 Aplicar Template...", "")
 
 
 def apply_template(template_name: Optional[str]):
@@ -274,7 +306,7 @@ def apply_template(template_name: Optional[str]):
         t.get("lighting", "Livre"),
         t.get("environment", "Livre"),
         t.get("negative", ALL_NEGATIVES["detailed"]),
-        gr.update(value=None),
+        gr.update(value=""),
     )
 
 
@@ -314,7 +346,7 @@ def apply_structured_to_video(
 
 
 # ============================================================
-# BUILD VIDEO TAB V5.2
+# BUILD VIDEO TAB V5.3
 # ============================================================
 
 def build_video(shared, tabs, editor, send, edited, selected, batch, edit_gallery, video_tab):
@@ -326,23 +358,23 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
 
     with gr.Tabs() as _video_subtabs:
         # ==================== SUB-ABA 1: CRIAR VÍDEO ====================
-        with gr.Tab("🎬 Criar Vídeo", id="video_create"):
+        with gr.Tab("Criar vídeo", id="video_create"):
             with gr.Row(elem_id="video-workspace", equal_height=False):
                 # ---------- COLUNA ESQUERDA: CONTROLES ORGANIZADOS ----------
-                with gr.Column(scale=5, min_width=360, elem_id="video-controls"):
+                with gr.Column(scale=5, min_width=320, elem_id="video-controls"):
                     # 1. Motor + Pré-carregar na GPU
                     with gr.Group():
                         with gr.Row():
                             model = gr.Dropdown(
                                 choices=get_video_model_choices(),
                                 value=WAN,
-                                label="Motor de Vídeo (Foco: Wan 2.2 & MiniMax H3)",
+                                label="Modelo de vídeo",
                                 elem_id="video-model-dd",
                                 scale=5,
                                 min_width=200,
                             )
                             warm = gr.Button(
-                                "⚡ Pré-carregar na GPU",
+                                "Pré-carregar",
                                 size="sm",
                                 scale=0,
                                 min_width=155,
@@ -388,14 +420,14 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                             lora_trigs.append(l_t)
                             lora_hints.append(l_hint)
 
-                        with gr.Accordion("✏️ Editar / Catalogar LoRA Selecionado (Slot 1)", open=False):
+                        with gr.Accordion("Editar LoRA da posição 1", open=False):
                             with gr.Row():
                                 qe_name = gr.Textbox(label="Nome", scale=2)
                                 qe_group = gr.Dropdown(
                                     choices=get_all_video_lora_groups(),
                                     value="Geral",
                                     allow_custom_value=True,
-                                    label="Grupo / Agrupamento",
+                                    label="Grupo",
                                     scale=2,
                                 )
                             with gr.Row():
@@ -407,7 +439,7 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                                 qe_target = gr.Dropdown(
                                     choices=get_video_target_model_choices(),
                                     value="Todos da família",
-                                    allow_custom_value=True,
+                                    allow_custom_value=False,
                                     label="Modelo Específico",
                                 )
                                 qe_mode = gr.Dropdown(
@@ -432,7 +464,8 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                         label="Cena e Movimento (suporta __wildcards__ e PT→EN)",
                         lines=4,
                         max_lines=10,
-                        placeholder="A small sailboat glides across a mountain lake at sunrise, golden volumetric light.",
+                        value="A young adult woman stands alone in her bedroom, turns toward the camera, gently adjusts her hair and smiles. Soft morning light through the curtains, steady camera, natural motion.",
+                        placeholder="Descreva a cena e o movimento.",
                         elem_id="video-main-prompt",
                     )
 
@@ -440,11 +473,11 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                         translate_btn = gr.Button("🌐 Traduzir PT→EN", size="sm", scale=1)
                         expand_wc_btn = gr.Button("🎲 Expandir Wildcards", size="sm", scale=1)
                         template_dd = gr.Dropdown(
-                            choices=list(PROMPT_TEMPLATES.keys()),
-                            value=None,
+                            choices=[TEMPLATE_PLACEHOLDER, *[(k, k) for k in PROMPT_TEMPLATES.keys()]],
+                            value="",
+                            label="Aplicar Template",
                             show_label=False,
                             container=False,
-                            placeholder="📋 Aplicar Template...",
                             scale=2,
                             min_width=160,
                         )
@@ -468,10 +501,6 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                             label="Formato",
                             min_width=115,
                         )
-
-                    with gr.Row(elem_id="video-actions"):
-                        go = gr.Button("🎬 Gerar Vídeo", variant="primary", scale=4, size="lg")
-                        cancel = gr.Button("⏹ Parar", scale=1, size="lg")
 
                     # 4. Foto Inicial & Quadro Final (I2V / Keyframe Conditioning)
                     with gr.Accordion(
@@ -501,15 +530,15 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                                 label="Prévia do Enquadramento", interactive=False, height=130
                             )
 
-                    # 5. Prompt Final Editável & Negativo (Foco V5.2!)
-                    with gr.Accordion("✏️ Editar Prompt Final & Negativo", open=False):
+                    # 5. Prompt Final Editável & Negativo (Foco V5.3!)
+                    with gr.Accordion("Prompt final e negativo", open=False):
                         with gr.Row():
                             preview_final_btn = gr.Button("🔄 Montar Prévia (Câmera + LoRAs + Cena)", size="sm")
                             preview_tr_chk = gr.Checkbox(value=True, label="Traduzir PT→EN ao montar")
                         video_token_md = gr.Markdown("")
                         use_edited_final = gr.Checkbox(
                             value=False,
-                            label="✅ Usar Prompt Final editado manualmente abaixo (congela edições próprias)",
+                            label="Usar o texto editado sem recompor o prompt",
                         )
                         final = gr.Textbox(
                             label="Prompt Positivo Final (enviado ao motor de vídeo)",
@@ -533,6 +562,14 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                                 scale=2,
                             )
                         choose.input(lambda k: ALL_NEGATIVES.get(k, k), choose, neg, queue=False)
+
+                    with gr.Row():
+                        automatic = gr.Checkbox(value=True, label="Reduzir qualidade e repetir se faltar memória", scale=3)
+                        estimate = gr.Button("Verificar recursos", size="sm", scale=1)
+                    prediction = gr.Markdown("")
+                    with gr.Row(elem_id="video-actions"):
+                        go = gr.Button("🎬 Gerar Vídeo", variant="primary", scale=4, size="lg")
+                        cancel = gr.Button("⏹ Parar", scale=1, size="lg")
 
                     # 6. Assistente de Cena Estruturado & Wildcards
                     with gr.Accordion("🧱 Assistente de Cena & Wildcards", open=False):
@@ -568,7 +605,7 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                         insert_wildcard_buttons(prompt, WILDCARD_MANAGER)
 
                     # 7. Parâmetros Avançados, A/B e Performance
-                    with gr.Accordion("⚙️ Avançado (Duração, Passos, CFG, Seed, A/B & Performance)", open=False):
+                    with gr.Accordion("Duração e ajustes avançados", open=False):
                         with gr.Row():
                             duration = gr.Slider(
                                 0,
@@ -634,7 +671,7 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                     result = gr.Video(label="Resultado · MP4", interactive=False, height=440, elem_id="video-result")
                     summary = gr.Markdown("Descreva a cena ou o movimento para habilitar a geração.")
                     msg = gr.Markdown(
-                        "💡 Dica: Use **⚡ Pré-carregar na GPU** para deixar o **Wan 2.2** ou **MiniMax H3** pronto antes de gerar."
+                        ""
                     )
 
                     with gr.Row():
@@ -650,7 +687,7 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                             table = gr.File(label="Relatório acumulado (.CSV)", interactive=False)
 
         # ==================== SUB-ABA 2: HISTÓRICO ====================
-        with gr.Tab("🗂️ Histórico & Sessão", id="video_history") as hist_tab:
+        with gr.Tab("Histórico", id="video_history") as hist_tab:
             gr.Markdown("Baixe seus vídeos e configurações JSON antes de encerrar a sessão do Google Colab.")
             sel = gr.Dropdown([], label="Gerações desta sessão", interactive=True)
 
@@ -690,9 +727,12 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                     lora_dds[1],
                     mode,
                     choose,
+                    lora_dds[2],
+                    use_edited_final,
+                    final,
                 ],
                 queue=False,
-            )
+            ).success(lambda: gr.update(selected="video_create"), outputs=_video_subtabs, queue=False)
 
         # ==================== SUB-ABA 3: FERRAMENTAS ====================
         tools_tab(shared, result)
@@ -728,7 +768,7 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
             [qe_name, qe_family, qe_target, qe_group, qe_mode, qe_weight, qe_triggers, qe_status],
             queue=False,
         )
-        qe_family.change(
+        qe_family.input(
             lambda f: gr.update(choices=get_video_target_model_choices(f), value="Todos da família"),
             qe_family,
             qe_target,
@@ -795,7 +835,7 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
 
         # Montar prévia editável do Prompt Final de Vídeo
         preview_final_btn.click(
-            build_video_preview_prompt,
+            lambda *args: (*build_video_preview_prompt(*args), True),
             [
                 model,
                 prompt,
@@ -812,10 +852,10 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                 lora_weights[2],
                 lora_trigs[2],
             ],
-            [final, neg, video_token_md],
+            [final, neg, video_token_md, use_edited_final],
         )
         # Se o usuário digitar diretamente no Prompt Final, ativa automaticamente o modo editado manual
-        final.input(lambda: True, outputs=use_edited_final, queue=False)
+        editing = final.input(lambda: True, outputs=use_edited_final, queue=False)
         use_edited_final.change(
             lambda active: gr.update(
                 label="Cena Principal (ignorada · usando Prompt Final editado)"
@@ -852,7 +892,7 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
             lora_trigs[2],
         ]
         gr.on(
-            [x.change for x in check_params],
+            [x.change for x in check_params if x is not final],
             check,
             check_params,
             [summary, go, final],
@@ -860,13 +900,15 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
             show_progress="hidden",
         )
 
+        editing.then(check, check_params, [summary, go, final], queue=False, show_progress="hidden")
+
         # Atualização de filtros (família, modalidade, grupo de LoRA, quadro final e VRAM)
         gr.on(
             [
                 model.change,
                 img.change,
                 profile.change,
-                vlora_group_dd.change,
+                vlora_group_dd.input,
                 refresh_vloras_btn.click,
                 video_tab.select,
             ],
@@ -879,7 +921,8 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
 
         # Cross-modal: Imagem/Edição → Vídeo
         send.click(selected_image, [selected, batch], [img, media_acc, tabs], queue=False)
-        edited.click(edited_image, edit_gallery, [img, tabs], queue=False)
+        edited.click(edited_image, edit_gallery, [img, tabs], queue=False).then(
+            lambda: gr.update(open=True), outputs=media_acc, queue=False)
 
         # Cross-modal: Vídeo → Aba Editar
         frame_btn.click(extract_frame, [result, position], [editor, tabs], queue=False)
@@ -917,14 +960,17 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                 final,
                 neg,
                 face_fix_chk,
+                automatic,
             ],
             [result, msg, meta, table, bundle],
             **shared,
         )
+        gr.on([model.input, img.change, profile.input, layout.input, duration.input], lambda: "", outputs=prediction, queue=False)
+        estimate.click(forecast, [model, img, profile, layout, duration], prediction, queue=False)
         cancel.click(interrupt, queue=False)
         warm.click(
             preload,
-            [model, img, profile],
+            [model, img, profile, automatic],
             [msg, support],
             **shared,
         ).then(

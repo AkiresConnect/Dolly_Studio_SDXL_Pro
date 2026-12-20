@@ -1,4 +1,4 @@
-"""Biblioteca de LoRAs de vídeo V5.2 — agrupamento, família/modelo alvo, edição completa, pré-download e URL/Arquivo."""
+"""Biblioteca de LoRAs de vídeo V5.3 — agrupamento, família/modelo alvo, edição completa, pré-download e URL/Arquivo."""
 import hashlib
 import os
 from pathlib import Path
@@ -111,7 +111,7 @@ def choices(
             specific = (row.get("model_target") or "Todos da família").strip()
             if specific and specific != "Todos da família":
                 spec_resolved = resolve_model_key(specific)
-                if spec_resolved in VIDEO_MODELS and spec_resolved != target_spec.key:
+                if spec_resolved != target_spec.key:
                     continue
         if mode and row.get("mode", "Ambos") not in ("Ambos", mode):
             continue
@@ -352,6 +352,19 @@ def forget(name: str) -> Tuple[Any, str]:
     return gr.update(choices=choices(), value=None), "Selecione um LoRA de vídeo cadastrado para remover."
 
 
+def validate_wan_width(path, model_key):
+    if not model_key.startswith("wan22_"):
+        return
+    expected = 3072 if model_key == "wan22_ti2v_5b" else 5120
+    with safe_open(str(path), framework="pt", device="cpu") as tensors:
+        for key in tensors.keys():
+            if key.endswith(("self_attn.q.lora_down.weight", "attn1.to_q.lora_A.weight")):
+                width = tensors.get_slice(key).get_shape()[-1]
+                if width in (3072, 5120) and width != expected:
+                    raise gr.Error(f"LoRA Wan de {'5B' if width == 3072 else '14B'} incompatível com {model_key}.")
+                break
+
+
 def resolve_loras(
     model_key: str,
     image_mode: bool,
@@ -378,6 +391,7 @@ def resolve_loras(
                 path = directory() / f"{sha}.safetensors"
             else:
                 raise gr.Error(f"Pesos ausentes em disco para '{key}'. Reenvie o arquivo na Biblioteca.")
+        validate_wan_width(path, model_key)
         result.append((str(path), float(weight), key))
 
     return tuple(result)
@@ -491,6 +505,11 @@ def import_video_lora(
 
     norm_family = _normalize_family_name(model_family)
     if not validate_now:
+        if norm_family in (None, "Auto"):
+            target = get_model_spec(model_target)
+            if not target:
+                raise gr.Error("Para baixar depois, escolha a família ou o modelo da LoRA.")
+            norm_family = target.family.value
         eff_fam = VideoModelFamily.WAN.value if norm_family in (None, "Auto") else norm_family
         if eff_fam not in {f.value for f in VideoModelFamily}:
             eff_fam = VideoModelFamily.WAN.value

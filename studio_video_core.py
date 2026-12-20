@@ -1,4 +1,4 @@
-"""Motores de vídeo otimizados V5.2 — Foco em Wan 2.2 e MiniMax H3 (ModularPipeline), pré-carga rápida, pré-download e LoRAs."""
+"""Motores de vídeo otimizados V5.3 — Foco em Wan 2.2 e MiniMax H3 (ModularPipeline), pré-carga rápida, pré-download e LoRAs."""
 import gc
 import inspect
 import json
@@ -13,7 +13,8 @@ import gradio as gr
 import torch
 
 from studio_core import BaseEngine, ENGINE, PERSIST_WEIGHTS, ui_log, weights_root
-from studio_download import DOWNLOADS, generic_repo_folder, prepare_generic_repo, repo_ready
+from studio_guard import check_memory, place_minimax, memory, choose_plan
+from studio_download import report, DOWNLOADS, generic_repo_folder, prepare_generic_repo, repo_ready
 from studio_video_models import (
     QUALITY_PROFILES,
     VIDEO_MODELS,
@@ -29,7 +30,7 @@ from studio_video_models import (
 
 diffusers_logging.set_verbosity_error()
 
-# Constantes principais da V5.2
+# Constantes principais da V5.3
 WAN = "wan22_ti2v_5b"
 MINIMAX = "minimax_h3"
 LTX = "ltx_video_2"
@@ -57,7 +58,7 @@ def resolve(name: str, image: bool) -> Tuple[str, str]:
     key = resolve_model_key(name)
     spec = get_model_spec(key)
     if not spec:
-        raise gr.Error(f"Modelo '{name}' não encontrado no registry V5.2.")
+        raise gr.Error(f"Modelo '{name}' não encontrado no registry V5.3.")
     mode = "Imagem" if image else "Texto"
     entry = MODELS.get(key, {})
     if mode not in entry:
@@ -201,7 +202,7 @@ def _get_cached_model(cache_key: Tuple[str, bool]) -> Optional[Any]:
 
 
 # ============================================================
-# VIDEO ENGINE PRINCIPAL (V5.2)
+# VIDEO ENGINE PRINCIPAL (V5.3)
 # ============================================================
 
 class VideoEngine(BaseEngine):
@@ -218,13 +219,14 @@ class VideoEngine(BaseEngine):
         self.peer = ENGINE
         ENGINE.peer = self
 
+        self.economical = False
         self.use_torch_compile = ENABLE_TORCH_COMPILE
         self.use_8bit = ENABLE_8BIT_QUANTIZATION
         self.use_flash_attn2 = ENABLE_FLASH_ATTN2
         self.force_fp16_vae = FORCE_FP16_VAE
 
         ui_log(
-            f"VideoEngine 5.2 inicializado: {self.gpu_name} ({self.vram_gb:.1f}GB) | "
+            f"VideoEngine 5.3 inicializado: {self.gpu_name} ({self.vram_gb:.1f}GB) | "
             f"Compile: {self.use_torch_compile} | 8-bit: {self.use_8bit} | FlashAttn2: {self.use_flash_attn2}"
         )
 
@@ -293,7 +295,7 @@ class VideoEngine(BaseEngine):
     def _should_use_cpu_offload(self, spec: VideoModelSpec) -> bool:
         if self.dtype == torch.float32:
             return False
-        if spec.is_modular:
+        if spec.is_modular or self.economical or memory()[0] < spec.vram_gb_recommended + 4 or spec.key in ("wan22_t2v_14b", "wan22_i2v_14b"):
             return True
         if self.vram_gb >= max(spec.vram_gb_recommended, 32):
             return False
@@ -303,52 +305,23 @@ class VideoEngine(BaseEngine):
         return bool(self.use_8bit) and self.vram_gb < spec.vram_gb_recommended
 
     def _load_modular_minimax(self, df: Any, spec: VideoModelSpec, source_or_local: str, local_only: bool, cache_dir: Optional[str]):
-        """Carrega MiniMax H3 via ModularPipeline + ComponentsManager (serve tanto t2va quanto fl2va)."""
-        mod_cls = getattr(df, "ModularPipeline", None)
-        if mod_cls is None:
-            return None
-
-        comp_mgr = getattr(df, "ComponentsManager", None)
-        if comp_mgr is None:
-            try:
-                from diffusers.modular_pipelines import ComponentsManager as comp_mgr
-            except Exception:
-                comp_mgr = None
-
-        manager = comp_mgr() if comp_mgr is not None else None
-        if manager is not None and torch.cuda.is_available() and hasattr(manager, "enable_auto_cpu_offload"):
-            try:
-                manager.enable_auto_cpu_offload(device="cuda")
-                ui_log("[MiniMax H3] ComponentsManager com Auto CPU Offload ativado.")
-            except Exception as exc:
-                ui_log(f"[MiniMax H3] Aviso ao configurar ComponentsManager: {exc}", "WARNING")
-
-        fp_sig = inspect.signature(mod_cls.from_pretrained).parameters
-        fp_kwargs: Dict[str, Any] = {}
-        if manager is not None and "components_manager" in fp_sig:
-            fp_kwargs["components_manager"] = manager
-        if cache_dir and "cache_dir" in fp_sig and not local_only:
-            fp_kwargs["cache_dir"] = cache_dir
-        if local_only and "local_files_only" in fp_sig:
-            fp_kwargs["local_files_only"] = True
-
-        pipe = mod_cls.from_pretrained(source_or_local, **fp_kwargs)
-        dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8) else self.dtype
-        if hasattr(pipe, "load_components"):
-            lc_sig = inspect.signature(pipe.load_components).parameters
-            lc_kwargs: Dict[str, Any] = {}
-            # "fl2va" carrega transformer/ + componentes compartilhados, atendendo t2va E fl2va sem recarga!
-            if "workflow" in lc_sig:
-                lc_kwargs["workflow"] = "fl2va"
-            if "dtype" in lc_sig:
-                lc_kwargs["dtype"] = dtype
-            elif "torch_dtype" in lc_sig:
-                lc_kwargs["torch_dtype"] = dtype
-            pipe.load_components(**lc_kwargs)
-        elif manager is None and torch.cuda.is_available() and hasattr(pipe, "to"):
-            pipe.to("cuda")
-
-        self.components_manager = manager
+        report("MiniMax H3 · lendo configuração")
+        pipe = df.ModularPipeline.from_pretrained(source_or_local, local_files_only=local_only)
+        dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else self.dtype
+        # Carrega somente os componentes compartilhados por texto e quadros.
+        workflow = pipe.blocks.get_workflow("fl2va")
+        required = {item.name for item in workflow.expected_components if item.default_creation_method == "from_pretrained"}
+        for name in sorted(required, key=lambda key: key in ("text_encoder", "transformer")):
+            report("MiniMax H3 · " + name)
+            if getattr(pipe, name, None) is None:
+                pipe.load_components(names=[name], dtype=dtype, local_files_only=local_only)
+            if getattr(pipe, name, None) is None:
+                raise ValueError(f"Componente MiniMax ausente ou incompatível: {name}.")
+            if memory()[2] < 2:
+                raise MemoryError("RAM insuficiente durante a carga.")
+        if torch.cuda.is_available():
+            place_minimax(pipe, self.economical)
+        report()
         return pipe
 
     def load_model(self, name: str, image_mode: bool = False) -> Any:
@@ -407,6 +380,27 @@ class VideoEngine(BaseEngine):
 
         local_dir = video_model_folder(key)
         has_local = local_dir.is_dir() and repo_ready(local_dir)
+        import diffusers as df
+        if spec.is_modular or spec.family == VideoModelFamily.WAN:
+            if spec.is_modular:
+                try:
+                    from diffusers.modular_pipelines.minimax_h3.modular_blocks_minimax_h3 import MiniMaxH3Blocks
+                    from diffusers.hooks.group_offloading import apply_group_offloading
+                    MiniMaxH3Blocks().get_workflow("fl2va")
+                except Exception as exc:
+                    raise gr.Error(f"MiniMax H3 indisponível neste ambiente: {exc}") from None
+            if not hasattr(df, pipeline_class_name):
+                raise gr.Error(f"Atualize Diffusers. Pipeline ausente: {pipeline_class_name}.")
+            try:
+                check_memory(spec)
+                if not has_local:
+                    download_video_model(key)
+                    has_local = repo_ready(local_dir)
+                    if not has_local:
+                        raise ValueError("Download incompleto. Retome na Biblioteca.")
+                report("Carregando pesos locais")
+            except ValueError as exc:
+                raise gr.Error(str(exc)) from None
         source_path = str(local_dir) if has_local else spec.repo_id
         cache_dir = str(Path(weights_root()) / "video_hub")
 
@@ -461,7 +455,9 @@ class VideoEngine(BaseEngine):
                     load_kwargs.update(_build_8bit_quantization_kwargs(dtype))
 
                 ui_log("Inicializando pipeline de vídeo...")
+                report("Montando pipeline de vídeo")
                 pipe = pipeline_class.from_pretrained(source_path, **load_kwargs)
+                report()
 
                 if spec.scheduler_class and spec.scheduler_config and hasattr(df, spec.scheduler_class):
                     scheduler_class = getattr(df, spec.scheduler_class)
@@ -480,7 +476,10 @@ class VideoEngine(BaseEngine):
                             pipe.vae.config.force_upcast = False
 
                 use_offload = self._should_use_cpu_offload(spec)
-                if use_offload and torch.cuda.is_available() and hasattr(pipe, "enable_model_cpu_offload"):
+                if self.economical and torch.cuda.is_available() and hasattr(pipe, "enable_sequential_cpu_offload"):
+                    pipe.enable_sequential_cpu_offload()
+                    ui_log("Modo econômico · transferência por camada")
+                elif use_offload and torch.cuda.is_available() and hasattr(pipe, "enable_model_cpu_offload"):
                     pipe.enable_model_cpu_offload()
                     ui_log(f"CPU Offload habilitado ({self.vram_gb:.1f}GB VRAM)")
                 elif torch.cuda.is_available() and hasattr(pipe, "to"):
@@ -495,6 +494,7 @@ class VideoEngine(BaseEngine):
             if self.use_torch_compile:
                 pipe = _apply_torch_compile(pipe, use_offload=use_offload)
 
+            report()
             self.pipe = pipe
             self.model_key = key
             self.model_mode = bool(image_mode)
@@ -504,16 +504,16 @@ class VideoEngine(BaseEngine):
             ui_log(f"Modelo de vídeo pronto em {time.time() - start_time:.1f}s (offload={use_offload})")
             return pipe
 
-        except torch.cuda.OutOfMemoryError:
+        except (torch.cuda.OutOfMemoryError, MemoryError, InterruptedError):
             self.unload_all()
-            raise gr.Error(
-                f"VRAM insuficiente para {spec.display_name}. Ative Quantização 8-bit ou escolha Wan 2.2 5B / perfil menor."
-            )
+            raise
         except gr.Error:
             self.unload_all()
             raise
         except Exception as exc:
             self.unload_all()
+            if "out of memory" in str(exc).lower():
+                raise MemoryError(str(exc)) from None
             raise gr.Error(f"Falha ao carregar {spec.display_name}: {exc}")
 
     def apply_lora(self, lora_path: str, weight: float, name: str = "") -> str:
@@ -576,6 +576,9 @@ class VideoEngine(BaseEngine):
             desc = " + ".join(f"{n} ({w:.2f})" for _, w, n in target)
             ui_log(f"LoRAs de vídeo aplicadas: {desc}")
             return f"✅ LoRAs ativas: {desc}"
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            self.unload_all()
+            raise
         except Exception as exc:
             self.unload_all()
             raise gr.Error(f"Falha ao aplicar LoRAs de vídeo: {exc}")
@@ -628,17 +631,15 @@ def format_vram_markdown(model_key: str, profile: str = "standard_5s") -> str:
     if not spec:
         return "VRAM estimada: —"
     est = estimate_vram_usage(model_key, profile)
-    offload_txt = " · Auto Offload" if est["will_offload"] else " · Direto na GPU"
-    audio_txt = " · 🔊 Áudio Estéreo Nativo" if spec.supports_native_audio else ""
-    state_txt = (
-        " · 🟢 **Pré-carregado na GPU**"
-        if est["is_preloaded"]
-        else (" · 💾 Em disco" if est["is_cached"] else "")
-    )
-    return (
-        f"VRAM est.: **~{est['estimated_gb']} GB** "
-        f"(Mín {spec.vram_gb_min} GB · Rec {spec.vram_gb_recommended} GB{offload_txt}{audio_txt}{state_txt})"
-    )
+    profile_key = resolve_profile_key(profile)
+    profile_data = QUALITY_PROFILES.get(profile_key, QUALITY_PROFILES["standard_5s"])
+    scale = profile_data.get("resolution_scale", 1)
+    w, h = spec.hd_resolution if profile_key.startswith("hd_") else [int(x * scale) for x in spec.default_resolution]
+    n = min(spec.max_frames, max(spec.min_frames, profile_data.get("seconds", 5) * spec.default_fps + 1))
+    _, plan = choose_plan(spec, w, h, n, est["is_preloaded"])
+    state = "Pré-carregado" if est["is_preloaded"] else ("Em disco" if est["is_cached"] else "Sob demanda")
+    return f"**{state}** · {plan}"
+
 
 
 __all__ = [

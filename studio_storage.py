@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Union
 MAX_BYTES = 8 * 1024 * 1024
 FORMAT = "dolly-studio-library"
 ACCEPTED_FORMATS = {FORMAT, "dolly_studio_v4"}
-ACCEPTED_VERSIONS = {"3.1", "3.3", "3.5", "4.0", "5.0", "5.1", "5.2"}
+ACCEPTED_VERSIONS = {"3.1", "3.3", "3.5", "4.0", "5.0", "5.1", "5.2", "5.3"}
 
 RECIPE_FIELDS = (
     "ckpt_id lora_id lora_weight quality_profile res_key num_images "

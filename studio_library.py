@@ -1,4 +1,4 @@
-"""Biblioteca persistente unificada V5.2 — Modelos & LoRAs (Imagem + Vídeo + Ambos), Grupos, Presets, Recipes e Backup."""
+"""Biblioteca persistente unificada V5.3 — Modelos & LoRAs (Imagem + Vídeo + Ambos), Grupos, Presets, Recipes e Backup."""
 import copy
 from html import escape
 import os
@@ -215,7 +215,7 @@ def evaluate_compatibility(ckpt_family: str, lora_family: str, lora_name: str = 
 
 
 class StudioLibrary:
-    """Biblioteca persistente V5.2: Modelos & LoRAs (Imagem + Vídeo + Ambos), Grupos, Presets, Recipes, Backup ZIP."""
+    """Biblioteca persistente V5.3: Modelos & LoRAs (Imagem + Vídeo + Ambos), Grupos, Presets, Recipes, Backup ZIP."""
 
     def __init__(self, storage_path: str = LOCAL_LIBRARY_FILE, backup_zip_path: str = LOCAL_BACKUP_ZIP):
         self.storage_path = storage_path
@@ -229,7 +229,7 @@ class StudioLibrary:
 
     def _default_data(self) -> Dict[str, Any]:
         return {
-            "version": 5.2,
+            "version": 5.3,
             "format": FORMAT,
             "recipes": {},
             "checkpoints": [dict(c) for c in BUILTIN_CHECKPOINTS],
@@ -272,16 +272,26 @@ class StudioLibrary:
             if r.get("ckpt_id") in REMOVED_LEGACY_CHECKPOINT_IDS:
                 r["ckpt_id"] = DEFAULT_CHECKPOINT_ID
 
+        migrated = []
         raw_vloras = copy.deepcopy(data.get("video_loras", {}))
         self.video_loras = {}
         for vname, vrow in raw_vloras.items():
             if not isinstance(vrow, dict):
                 continue
             fam = _normalize_video_family_str(vrow.get("model", "Wan 2.2"))
-            if fam in ("CogVideoX", "FLUX", "Qwen Image", "Z-Image", "Krea"):
-                # Ignora entradas de CogVideoX removido
-                if fam == "CogVideoX":
-                    continue
+            if fam == "CogVideoX" or vrow.get("model") in ("Wan 2.1", "LTX Video · 0.9.5"):
+                continue
+            if fam in DIT_IMAGE_FAMILIES or fam == "Krea":
+                sha = vrow.get("sha") or ""
+                path = Path(weights_root()) / "video_loras" / f"{sha}.safetensors"
+                source = str(path) if sha and path.is_file() else vrow.get("source")
+                if not source and sha:
+                    source = str(path)
+                if source:
+                    migrated.append(dict(vrow, id="legacy_" + uuid.uuid5(uuid.NAMESPACE_URL, vname).hex,
+                                         name=vname, family="Krea 2" if fam == "Krea" else fam,
+                                         source=source, manual_family=True, scope="image"))
+                continue
             self.video_loras[vname] = {
                 "type": vrow.get("type") if vrow.get("type") in ("video", "both") else "video",
                 "model": fam,
@@ -323,7 +333,7 @@ class StudioLibrary:
 
         self.loras = []
         seen = set()
-        for lr in data.get("loras") or []:
+        for lr in [*(data.get("loras") or []), *migrated]:
             if isinstance(lr, dict) and lr.get("id") and lr.get("source") and lr["id"] not in seen:
                 seen.add(lr["id"])
                 base_hint = str(lr.get("base_hint") or "")
@@ -356,7 +366,7 @@ class StudioLibrary:
 
     def payload(self) -> Dict[str, Any]:
         return dict(
-            version=5.2,
+            version=5.3,
             format=FORMAT,
             checkpoints=self.checkpoints,
             loras=self.loras,
@@ -599,6 +609,10 @@ class StudioLibrary:
         if not entry.get("sha") and not clean_src:
             raise ValueError("Este LoRA ainda não foi baixado em disco — mantenha uma URL de origem válida.")
 
+        if clean_src and clean_src != entry.get("source", ""):
+            if not clean_src.startswith("https://"):
+                raise ValueError("Use uma URL HTTPS para substituir o arquivo.")
+            entry.update(sha="", base_hint="")
         norm_fam = _normalize_video_family_str(family)
         entry.update(
             type="both" if scope == "both" else "video",

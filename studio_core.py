@@ -1,4 +1,4 @@
-# studio_core.py — Core do Dolly Studio 5.2 (Imagem Multi-Arquitetura + Vídeo Unificado)
+# studio_core.py — Core do Dolly Studio 5.3 (Imagem Multi-Arquitetura + Vídeo Unificado)
 # Encoding: UTF-8
 from collections import deque
 import gc
@@ -24,8 +24,8 @@ import torch
 from PIL import Image, ImageFilter
 from diffusers import (
     AutoencoderKL,
-    AutoPipelineForImage2Image,
-    AutoPipelineForInpainting,
+    StableDiffusionXLImg2ImgPipeline,
+    StableDiffusionXLInpaintPipeline,
     DPMSolverMultistepScheduler,
     EulerAncestralDiscreteScheduler,
     EulerDiscreteScheduler,
@@ -40,6 +40,7 @@ from transformers import (
 )
 
 from studio_download import (
+    _hf_headers, check_hub_access,
     DOWNLOADS,
     fetch,
     generic_repo_folder,
@@ -485,7 +486,10 @@ def download_with_curl(
             ui_log(f"Cache ilegível. Baixando novamente {fname}.", "WARNING")
 
     ui_log(f"Baixando {fname}...")
-    fetch(url_final, local_path, fname[:44], headers={"User-Agent": "Mozilla/5.0"})
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if urlparse(url_final).hostname == "huggingface.co" and urlparse(url_final).scheme == "https":
+        headers.update(_hf_headers())
+    fetch(url_final, local_path, fname[:44], headers=headers)
     ui_log(f"Download validado: {fname} ({os.path.getsize(local_path) / 2**20:.1f} MB)")
     return local_path
 
@@ -829,7 +833,7 @@ class StudioEngine(BaseEngine):
         self.civitai_token: str = os.environ.get("CIVITAI_TOKEN", "").strip()
         self.civitai_red_token: str = os.environ.get("CIVITAI_RED_TOKEN", "").strip()
         ui_log(
-            f"StudioEngine 5.2: {self.gpu_name} ({self.vram_gb:.1f}GB) | {self.dtype} | Offload: {self.recommended_offload}"
+            f"StudioEngine 5.3: {self.gpu_name} ({self.vram_gb:.1f}GB) | {self.dtype} | Offload: {self.recommended_offload}"
         )
 
     def set_civitai_token(self, token: str) -> str:
@@ -1067,7 +1071,12 @@ class StudioEngine(BaseEngine):
             else:
                 hub_cache = str(Path(weights_root()) / "image_hub")
                 os.makedirs(hub_cache, exist_ok=True)
-                pipe = pipe_cls.from_pretrained(model_id, torch_dtype=self.dtype, cache_dir=hub_cache)
+                if model_id.startswith("http") or model_id.endswith(".safetensors"):
+                    raise ValueError("Use o repositório Diffusers completo para este modelo DiT. Cadastre adaptadores na seção LoRA.")
+                folder = prepare_generic_repo(model_id, weights_root(), subdir="image_hub")
+                report("Carregando componentes de imagem")
+                pipe = pipe_cls.from_pretrained(folder, dtype=self.dtype, local_files_only=True)
+                report()
 
             if hasattr(pipe, "vae") and pipe.vae is not None:
                 if hasattr(pipe.vae, "enable_slicing"):
@@ -1302,7 +1311,7 @@ class StudioEngine(BaseEngine):
         self.pipe.set_ip_adapter_scale(float(scale))
 
     def get_img2img_pipe(self):
-        sub = AutoPipelineForImage2Image.from_pipe(self.pipe)
+        sub = StableDiffusionXLImg2ImgPipeline.from_pipe(self.pipe)
         if self.ip_adapter_mode is not None and self.image_encoder is not None:
             sub.register_modules(image_encoder=self.image_encoder, feature_extractor=self.feature_extractor)
         if self.use_offload:
@@ -1310,7 +1319,7 @@ class StudioEngine(BaseEngine):
         return sub
 
     def get_inpaint_pipe(self):
-        sub = AutoPipelineForInpainting.from_pipe(self.pipe)
+        sub = StableDiffusionXLInpaintPipeline.from_pipe(self.pipe)
         if self.ip_adapter_mode is not None and self.image_encoder is not None:
             sub.register_modules(image_encoder=self.image_encoder, feature_extractor=self.feature_extractor)
         if self.use_offload:

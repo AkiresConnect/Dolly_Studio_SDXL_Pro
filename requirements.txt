@@ -1,4 +1,4 @@
-# Dolly Studio 5.1 — Dependências alinhadas ao Google Colab (preserva PyTorch/NumPy/Pillow nativos)
+# Dolly Studio 5.3 — Dependências alinhadas ao Google Colab (preserva PyTorch/NumPy/Pillow nativos)
 diffusers>=0.43.0
 transformers>=5.24.0
 accelerate>=1.16.0
@@ -11,6 +11,7 @@ opencv-python-headless
 requests
 imageio
 imageio-ffmpeg
+av
 ftfy
 sentencepiece
 psutil

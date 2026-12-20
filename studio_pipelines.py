@@ -1,4 +1,4 @@
-"""Pipelines de geração de imagem V5.2 (SDXL/Pony + FLUX, Krea 2, Qwen Image, Z-Image) — txt2img, edit, ip-adapter, multi-subject."""
+"""Pipelines de geração de imagem V5.3 (SDXL/Pony + FLUX, Krea 2, Qwen Image, Z-Image) — txt2img, edit, ip-adapter, multi-subject."""
 import inspect
 import math
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -116,6 +116,14 @@ def _prepare_model_and_lora(
             lora = None
     else:
         lora = LIBRARY.get_lora(lora_id)
+    dit_families = {"FLUX", "Krea 2", "Qwen Image", "Z-Image"}
+    for item in [lora, *extras]:
+        if not item or not isinstance(item, dict):
+            continue
+        family = item.get("family")
+        base = ckpt.get("family")
+        if family and family != "Não identificada" and family != base and (family in dit_families or base in dit_families):
+            raise ValueError(f"LoRA {item['name']} da família {family} incompatível com {base}.")
     pipe = ENGINE.ensure_base_model(
         ckpt["source"],
         bool(use_offload),
@@ -234,7 +242,9 @@ def _make_step_callback(progress: Optional[gr.Progress], img_idx: int, total_img
         frac = (img_idx + min(cur_step / max(total_steps, 1), 1.0)) / max(total_imgs, 1)
         if progress is not None:
             progress(min(max(frac, 0.02), 0.99), desc=f"{label} {img_idx+1}/{total_imgs} — Passo {cur_step}/{total_steps} ({sec_per_it:.1f}s/it · ~{eta:.0f}s)")
-        if cancel_event and cancel_event.is_set(): pipe_ref._interrupt = True
+        if cancel_event and cancel_event.is_set():
+            pipe_ref._interrupt = True
+            raise InterruptedError("Imagem cancelada antes da decodificação.")
         return callback_kwargs
     return _callback
 

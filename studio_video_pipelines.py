@@ -1,4 +1,4 @@
-"""Pipelines de geração de vídeo V5.2 — Foco em Wan 2.2 e MiniMax H3 (vídeo + áudio), Prompt Final editável e até 3 LoRAs com triggers."""
+"""Pipelines de geração de vídeo V5.3 — Foco em Wan 2.2 e MiniMax H3 (vídeo + áudio), Prompt Final editável e até 3 LoRAs com triggers."""
 import csv
 import hashlib
 import inspect
@@ -18,6 +18,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 import psutil
 import torch
 
+from studio_guard import choose_plan, watch_forward
+from studio_download import monitor, report
 from studio_core import (
     ANATOMY_NEGATIVE_BOOST,
     DRIVE_OUTPUT_DIR,
@@ -402,6 +404,7 @@ def record(
     info: Dict[str, Any],
     audio: Any = None,
     audio_sample_rate: Optional[int] = None,
+    event=None,
 ) -> Tuple[str, str, str]:
     from diffusers.utils import export_to_video
 
@@ -414,10 +417,11 @@ def record(
         try:
             from diffusers.utils.export_utils import encode_video
 
-            arr_frames = np.stack([np.asarray(f.convert("RGB")) for f in frames], axis=0)
-            aud_tensor = audio.float().cpu() if hasattr(audio, "float") else audio
+            aud_tensor = torch.as_tensor(audio).detach().float().cpu()
+            if aud_tensor.ndim == 3 and aud_tensor.shape[0] == 1:
+                aud_tensor = aud_tensor[0]
             encode_video(
-                arr_frames,
+                frames,
                 fps=info["fps"],
                 output_path=mp4_target,
                 audio=aud_tensor,
@@ -431,7 +435,17 @@ def record(
 
     if not exported_with_audio:
         export_frames = frames * max(int(info.get("fps", 24)), 8) if len(frames) == 1 else frames
-        video = export_to_video(export_frames, mp4_target, fps=info["fps"], quality=8)
+        if event is None:
+            video = export_to_video(export_frames, mp4_target, fps=info["fps"], quality=8)
+        else:
+            with io.get_writer(mp4_target, fps=info["fps"], quality=8, codec="libx264", macro_block_size=1) as writer:
+                for frame in export_frames:
+                    if event.is_set():
+                        raise Cancelled()
+                    writer.append_data(np.asarray(frame.convert("RGB")))
+            video = mp4_target
+    if event is not None and event.is_set():
+        raise Cancelled()
 
     meta = stem.with_suffix(".json")
     info.update(
@@ -535,7 +549,9 @@ def generate(
         progress(0.01, desc="Preparando modelo de vídeo...")
 
         has_visual_cond = (fitted_first is not None) or (fitted_last is not None and spec_obj.is_modular)
-        model = VIDEO_ENGINE.load_model(model_key, has_visual_cond)
+        with monitor(stopped, lambda msg, frac: progress(.01, desc=msg)):
+            report()
+            model = VIDEO_ENGINE.load_model(model_key, has_visual_cond)
         if stopped.is_set():
             raise Cancelled()
 
@@ -601,11 +617,17 @@ def generate(
             call_kwargs["callback_on_step_end"] = step_cb
         if spec_obj.is_modular and "output" in params:
             call_kwargs["output"] = ["videos", "audio", "sampling_rate"]
+            call_kwargs["output_type"] = "pil"
+            if hasattr(model, "blocks"):
+                accepted = {param.name for param in model.blocks.inputs}
+                call_kwargs = {k: v for k, v in call_kwargs.items() if k in accepted or k == "output"}
         elif accepts("output_type"):
             call_kwargs["output_type"] = "pil"
 
-        with torch.inference_mode():
+        with torch.inference_mode(), watch_forward(model, stopped):
             out = model(**call_kwargs)
+        if stopped.is_set():
+            raise Cancelled()
 
         audio_track = None
         audio_sr = None
@@ -682,7 +704,9 @@ def generate(
             **clean_details,
         )
 
-        paths = record(frames, info, audio=audio_track, audio_sample_rate=audio_sr)
+        if stopped.is_set():
+            raise Cancelled()
+        paths = record(frames, info, audio=audio_track, audio_sample_rate=audio_sr, event=stopped)
         dur_label = f"{len(frames) / fps:.2f}s ({len(frames)} quadros)"
         aud_badge = " · 🔊 Áudio Estéreo" if info.get("audio_sincronizado") else ""
         status = (
@@ -690,22 +714,28 @@ def generate(
             f"Preparo {ready - start:.1f}s · Geração {end - ready:.1f}s  \n"
             f"Picos de VRAM {info['vram_GiB']:.2f} GB · RAM {peak[0]:.2f} GB"
         )
+        if audio_track is not None and not info.get("audio_sincronizado"):
+            status += "  \nO áudio não pôde ser exportado. O MP4 ficou sem som."
         if details.get("faces_fixed", 0):
             status += f"  \nRostos refinados: {details['faces_fixed']}"
 
         return paths[0], status, paths[1], paths[2]
 
-    except Cancelled:
+    except (Cancelled, InterruptedError):
+        release()
+        raise Cancelled() from None
+    except (torch.cuda.OutOfMemoryError, MemoryError):
         release()
         raise
-    except torch.cuda.OutOfMemoryError:
-        release()
-        raise gr.Error("VRAM insuficiente. Tente perfil menor, menor duração, Quantização 8-bit ou Wan 2.2 5B.") from None
     except gr.Error:
         release()
         raise
     except Exception as exc:
         release()
+        if stopped.is_set():
+            raise Cancelled() from None
+        if "out of memory" in str(exc).lower():
+            raise MemoryError(str(exc)) from None
         raise gr.Error(f"Erro na geração de vídeo: {exc}") from exc
     finally:
         stop_event.set()
@@ -820,7 +850,7 @@ def check(
     else:
         triggers = collect_video_lora_triggers([(l1, w1, t1), (l2, w2, t2), (l3, w3, t3)])
         composed = compose_video_final_prompt(prompt or "", camera, triggers)
-        final_upd = gr.update(value=composed)
+        final_upd = gr.update() if composed == (edited_pos or "") else gr.update(value=composed)
 
     return (
         error or f"**{w}×{h}** · {secs_txt} · **{int(steps or k)} passos** · {2 if ab != 'single' else 1} saída(s){cost}",
@@ -835,7 +865,7 @@ def check(
 
 def interrupt(request: gr.Request = None):
     session = getattr(request, "session_hash", None)
-    gr.Info("Parada solicitada." if stop_job(session) else "Nenhuma geração ativa.")
+    gr.Info("Parada solicitada. Aguardando o bloco atual." if stop_job(session) else "Nenhuma tarefa ativa nesta sessão.")
 
 
 def run(
@@ -869,6 +899,7 @@ def run(
     face_fix: bool = False,
     request: gr.Request = None,
     progress: gr.Progress = gr.Progress(),
+    automatic: bool = True,
 ):
     # Compatibilidade caso request/progress tenham sido passados posicionalmente no formato legado de 21 args
     if hasattr(l3, "session_hash") or callable(w3):
@@ -903,48 +934,62 @@ def run(
     if last_frame and spec_obj.family == VideoModelFamily.LTX and not img_path:
         raise gr.Error("No LTX Video 2.0, envie também a foto inicial ao usar o quadro final.")
 
-    raw_slots = [(l1, w1), (l2, w2), (l3, w3)]
-    adapters = resolve_loras(resolved_key, has_visual, raw_slots)
-    if ab == "lora" and not adapters:
-        gr.Warning("Selecione pelo menos um LoRA com peso > 0 para comparação Sem/Com LoRA.")
-        return
-    if len(set(f for f, _, _ in adapters)) != len(adapters):
-        gr.Warning("LoRA duplicado nos slots selecionados.")
-        return
-    if any(Path(f).suffix.lower() != ".safetensors" for f, _, _ in adapters):
-        raise gr.Error("Use arquivos .safetensors.")
-
-    lora_triggers = collect_video_lora_triggers([(l1, w1, bool(t1)), (l2, w2, bool(t2)), (l3, w3, bool(t3))])
-
     session = getattr(request, "session_hash", None)
     event = start_job(session)
     try:
-        yield from render(
-            resolved_key,
-            last_frame,
-            img_path,
-            prompt,
-            profile,
-            layout,
-            seed,
-            cfg,
-            neg,
-            mode,
-            camera,
-            steps,
-            ab,
-            other,
-            duration,
-            adapters,
-            event,
-            progress,
-            lora_triggers=lora_triggers,
-            use_edited_final=bool(use_edited_final),
-            edited_pos_prompt=edited_pos_prompt or "",
-            edited_neg_prompt=edited_neg_prompt or "",
-            face_fix=bool(face_fix),
-        )
-    except Cancelled:
+        width, height, count, _, _ = spec(resolved_key, profile, layout, None, duration)
+        loaded = VIDEO_ENGINE.pipe is not None and VIDEO_ENGINE.model_key == resolved_key
+        low, summary = choose_plan(spec_obj, width, height, count, loaded)
+        progress(.001, desc=summary)
+        ui_log(summary)
+        if not loaded:
+            VIDEO_ENGINE.economical = bool(automatic and low)
+        with monitor(event, lambda msg, frac: progress(.005, desc=msg)):
+            report()
+            raw_slots = [(l1, w1), (l2, w2), (l3, w3)]
+            adapters = resolve_loras(resolved_key, has_visual, raw_slots)
+            if ab == "lora" and not adapters:
+                gr.Warning("Selecione pelo menos um LoRA com peso > 0 para comparação Sem/Com LoRA.")
+                return
+            if len(set(f for f, _, _ in adapters)) != len(adapters):
+                gr.Warning("LoRA duplicado nos slots selecionados.")
+                return
+            if any(Path(f).suffix.lower() != ".safetensors" for f, _, _ in adapters):
+                raise gr.Error("Use arquivos .safetensors.")
+        
+            lora_triggers = collect_video_lora_triggers([(l1, w1, bool(t1)), (l2, w2, bool(t2)), (l3, w3, bool(t3))])
+        
+
+        seed = int(seed) if seed is not None and seed >= 0 else secrets.randbits(32)
+        reduced = bool(automatic and low)
+        for attempt in range(2):
+            if event.is_set():
+                raise Cancelled()
+            chosen = "preview_1s" if reduced else profile
+            seconds = min(int(duration or get_profile_seconds(resolve_profile_key(profile))), 5 if spec_obj.is_modular else 1) if reduced else duration
+            if reduced:
+                gr.Warning("Proteção de memória ativa. Usando prévia reduzida com o mesmo modelo, seed e LoRAs.")
+            try:
+                yield from render(
+                    resolved_key, last_frame, img_path, prompt, chosen, layout, seed, cfg, neg, mode,
+                    camera, steps, ab, other, seconds, adapters, event, progress,
+                    lora_triggers=lora_triggers, use_edited_final=bool(use_edited_final),
+                    edited_pos_prompt=edited_pos_prompt or "", edited_neg_prompt=edited_neg_prompt or "",
+                    face_fix=bool(face_fix), reduced=reduced,
+                )
+                return
+            except (MemoryError, torch.cuda.OutOfMemoryError):
+                if event.is_set():
+                    raise Cancelled() from None
+                if attempt or not automatic:
+                    raise gr.Error("Memória insuficiente. Pesos mantidos em disco. Libere RAM e VRAM ou use Wan 2.2 5B em prévia.") from None
+            # A exceção e os tensores locais precisam sair do escopo antes da coleta.
+            release()
+            clean()
+            VIDEO_ENGINE.economical = True
+            reduced = True
+            progress(.01, desc="Memória insuficiente. Reiniciando uma vez em modo econômico.")
+    except (Cancelled, InterruptedError):
         yield gr.skip(), "⏹ Interrompido. Vídeos concluídos ficam no histórico.", gr.skip(), gr.skip(), gr.skip()
     finally:
         finish_job(session, event)
@@ -974,6 +1019,7 @@ def render(
     edited_pos_prompt: str = "",
     edited_neg_prompt: str = "",
     face_fix: bool = False,
+    reduced: bool = False,
 ):
     prof_key = resolve_profile_key(profile)
     cam_key = resolve_camera_key(camera)
@@ -1030,6 +1076,7 @@ def render(
             segundos=seconds,
             descricao=expanded_prompt,
             prompt_final_editado=bool(use_edited_final),
+            modo_economico=reduced,
             formato=layout,
             loras=[(labels.get(Path(f).stem, nm or Path(f).name), wt) for f, wt, nm in selected],
             grupo=group,
@@ -1063,6 +1110,8 @@ def render(
             event,
             last_frame,
         )
+        if reduced:
+            msg = "Prévia reduzida por proteção de memória · " + msg
         files.extend([video, meta])
         if variant == "A":
             yield video, msg, meta, table, None
@@ -1087,6 +1136,8 @@ def render(
     bundle = OUT / f"teste_{group}.zip"
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as z:
         for f in files + ([table] if table and Path(table).exists() else []):
+            if event.is_set():
+                raise Cancelled()
             if f and Path(f).exists():
                 z.write(f, Path(f).name)
     yield video, msg, meta, table, str(bundle)
@@ -1134,12 +1185,12 @@ def restore(file: Any):
         cfg_val = float(d.get("cfg", 5.0))
         steps_val = int(d.get("passos", 0))
         secs_val = int(d.get("segundos", max(1, round(int(d.get("quadros", 121)) / 24))))
-        secs_val = min(max(secs_val, 0), 10)
+        secs_val = min(max(secs_val, 0), 12)
         ajuste_val = d.get("ajuste") or "Preservar com bordas desfocadas"
         if ajuste_val not in ("Preservar com bordas desfocadas", "Recorte central"):
             ajuste_val = "Preservar com bordas desfocadas"
 
-        # Ordem exata dos 17 outputs conectados em studio_video_ui.py
+        # Restaura também o prompt manual e limpa o terceiro adaptador.
         values = [
             model_key,
             None,
@@ -1147,7 +1198,7 @@ def restore(file: Any):
             prof_key,
             fmt,
             int(d.get("seed", 42)),
-            cfg_val,
+            cfg_val or 5.0,
             d.get("negativo", ""),
             cam_key,
             steps_val,
@@ -1158,6 +1209,9 @@ def restore(file: Any):
             None,
             ajuste_val,
             gr.update(value=None),
+            "none",
+            bool(d.get("prompt_final_editado")),
+            d.get("prompt", ""),
         ]
 
         needs = [str(d.get("origem") or "imagem original")] if d.get("modo") == "Imagem" else []

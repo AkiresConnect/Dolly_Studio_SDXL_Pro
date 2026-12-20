@@ -1,5 +1,8 @@
-"""Interface Gradio principal V5.2 — Otimizada: Criar Imagem, Gerador de Vídeo, Editar, Biblioteca Unificada (Pré-Download + Catálogo) e Abas Arquivadas leves."""
+"""Interface Gradio principal V5.3 — Otimizada: Criar Imagem, Gerador de Vídeo, Editar, Biblioteca Unificada (Pré-Download + Catálogo) e Abas Arquivadas leves."""
 from functools import partial
+from pathlib import Path
+import hashlib
+import shutil
 from html import escape
 import os
 from typing import Any, Dict, List, Optional, Tuple
@@ -9,6 +12,7 @@ from PIL import Image
 
 from studio_core import (
     ACCEL_CHOICES,
+    LORA_CACHE_DIR, DRIVE_OUTPUT_DIR,
     ENGINE,
     PERSIST_WEIGHTS,
     QUALITY_PROFILE_CHOICES,
@@ -25,7 +29,7 @@ from studio_core import (
     get_recent_logs,
     stop_job,
 )
-from studio_download import DOWNLOADS
+from studio_download import DOWNLOADS, check_hub_access
 from studio_library import (
     CHECKPOINT_FAMILIES,
     DEFAULT_CHECKPOINT_ID,
@@ -79,12 +83,12 @@ GPU_QUEUE = {"concurrency_id": "studio_engine", "concurrency_limit": 1}
 # ============================================================
 
 TRANSFER_SCOPE_CHOICES = [
-    ("Todos (Imagem + Vídeo)", "all"),
-    ("🎨 Imagem (Modelos + LoRAs)", "image"),
-    ("🎬 Vídeo (Modelos + LoRAs)", "video"),
-    ("🔄 Ambos / Compartilhados", "both"),
-    ("📦 Apenas Modelos Base", "models"),
-    ("🧩 Apenas LoRAs", "loras"),
+    ("Tudo", "all"),
+    ("Imagem", "image"),
+    ("Vídeo", "video"),
+    ("Compartilhados", "both"),
+    ("Modelos", "models"),
+    ("LoRAs", "loras"),
 ]
 
 
@@ -270,7 +274,7 @@ def transfer_action(tokens, scope_filter: str = "all", cancel: bool = False):
         if cancel:
             DOWNLOADS.cancel(jkey)
         else:
-            if not item["can_download"]:
+            if item["in_disk"] or not item["can_download"]:
                 continue
             DOWNLOADS.enqueue(jkey, f"{item['badge']}: {item['name']}", item["callback"])
             queued_any = True
@@ -294,13 +298,13 @@ def transfer_enqueue_pending(scope_filter: str = "all"):
 def transfer_panel(tab, prefix: str):
     target = "Google Drive" if PERSIST_WEIGHTS else "disco local da sessão (Colab)"
     gr.Markdown(
-        f"### 📥 Central de Pré-Download em 2º Plano · Destino: **{target}**\n"
-        "Pré-baixe **Modelos de Imagem**, **Modelos de Vídeo (Wan 2.2, MiniMax H3...)** e **LoRAs (Imagem, Vídeo e Ambos)** sem travar a interface nem ocupar a GPU."
+        f"Destino dos downloads · **{target}**\n"
+        "O download usa disco. Para carregar o modelo na memória, abra a aba Vídeo."
     )
     scope_radio = gr.Radio(
         choices=TRANSFER_SCOPE_CHOICES,
         value="all",
-        label="Filtrar Categoria para Pré-Download",
+        label="Mostrar",
     )
     with gr.Row():
         selection = gr.Dropdown(
@@ -312,11 +316,13 @@ def transfer_panel(tab, prefix: str):
             scale=5,
             min_width=240,
         )
+    with gr.Row():
         enqueue = gr.Button(
             "⬇️ Baixar seleção", variant="primary", min_width=155, elem_id=f"{prefix}-download"
         )
-        enqueue_all_pending = gr.Button("⚡ Baixar pendentes do filtro", min_width=185)
-        stop = gr.Button("⏹ Cancelar", min_width=110)
+        enqueue_all_pending = gr.Button("Baixar todos do filtro", min_width=185)
+        stop = gr.Button("Cancelar seleção", min_width=110)
+        stop_all = gr.Button("Parar toda a fila", min_width=120)
         refresh = gr.Button("🔄 Atualizar", min_width=100)
 
     listing = gr.HTML(transfer_display("all"), elem_id=f"{prefix}-status")
@@ -334,14 +340,15 @@ def transfer_panel(tab, prefix: str):
 
     options = dict(queue=False, show_progress="hidden")
     outputs = [listing, timer]
-    tab.select(fn=reset_choices, inputs=scope_radio, outputs=[selection, *outputs], **options)
+    tab.select(fn=refresh_choices, inputs=[selection, scope_radio], outputs=[selection, *outputs], **options)
     scope_radio.change(fn=reset_choices, inputs=scope_radio, outputs=[selection, *outputs], **options)
     refresh.click(fn=refresh_choices, inputs=[selection, scope_radio], outputs=[selection, *outputs], **options)
     enqueue.click(fn=transfer_action, inputs=[selection, scope_radio], outputs=outputs, **options)
     enqueue_all_pending.click(fn=transfer_enqueue_pending, inputs=scope_radio, outputs=outputs, **options)
     stop.click(fn=lambda ids, sc: transfer_action(ids, sc, True), inputs=[selection, scope_radio], outputs=outputs, **options)
+    stop_all.click(lambda scope: DOWNLOADS.cancel_all() or transfer_tick(scope), scope_radio, outputs, **options)
     timer.tick(fn=transfer_tick, inputs=scope_radio, outputs=outputs, **options)
-    return (lambda: reset_choices("all")), [selection, *outputs]
+    return refresh_choices, [selection, scope_radio], [selection, *outputs]
 
 
 # ============================================================
@@ -363,7 +370,11 @@ def filter_image_checkpoints(family_filter: str, current_ckpt: str):
 def filter_image_loras(group_filter: str, family_filter: str, *current_ids):
     choices = LIBRARY.get_lora_choices(family_filter=family_filter or "Todos", group_filter=group_filter or "Todos")
     valid = {lid for _, lid in choices}
-    return tuple(gr.update(choices=choices, value=lid if lid in valid else "none") for lid in current_ids)
+    known = {key: label for label, key in LIBRARY.get_lora_choices()}
+    return tuple(
+        gr.update(choices=choices + ([(known[lid], lid)] if lid in known and lid not in valid else []),
+                  value=lid if lid in known else "none") for lid in current_ids
+    )
 
 
 def recipe_choices():
@@ -507,8 +518,26 @@ def handle_add_checkpoint(name, source, family, validate_now, cur_lora_id):
         return (gr.update(),) * 6 + (LIBRARY.summary_html(), gr.update(), name, source, f"ERRO: {exc}")
 
 
-def handle_add_lora(name, source, weight, triggers, family_override, validate_now, cur_ckpt_id, group="Geral", scope="image"):
+def handle_add_lora(name, source, weight, triggers, family_override, validate_now, cur_ckpt_id, group="Geral", scope="image", upload=None):
     try:
+        if upload:
+            if (source or "").strip():
+                raise ValueError("Escolha apenas uma origem, link ou arquivo.")
+            path = Path(upload)
+            if path.suffix.lower() != ".safetensors":
+                raise ValueError("Selecione um arquivo .safetensors.")
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            folder = Path(DRIVE_OUTPUT_DIR, "pesos", "loras") if PERSIST_WEIGHTS else Path(LORA_CACHE_DIR)
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / (digest + ".safetensors")
+            if not target.exists():
+                part = target.with_suffix(".part")
+                shutil.copyfile(path, part)
+                part.replace(target)
+            source = str(target)
+            name = name or path.stem
+            validate_now = True
         new_id, msg = LIBRARY.add_lora(
             name,
             source,
@@ -625,6 +654,12 @@ def handle_import_library(file_obj):
 
 # ---------- Helpers de Catálogo / Edição de LoRA de Vídeo na Aba Biblioteca ----------
 
+def library_video_fields(key):
+    fields = list(get_video_lora_edit_fields(key))
+    fields[3] = gr.update(choices=get_video_target_model_choices(fields[2]), value=fields[3])
+    return tuple(fields)
+
+
 def _filter_video_lora_dropdown(fam_filter: str, grp_filter: str, selected_key: Optional[str] = None):
     fam = None if (not fam_filter or fam_filter == "Todas") else fam_filter
     grp = None if (not grp_filter or grp_filter == "Todos") else grp_filter
@@ -706,8 +741,34 @@ def preload_ip_adapter(mode: str, ckpt_id: str, use_offload: bool, use_vae_fp16_
 
 
 # ============================================================
-# BUILD UI PRINCIPAL V5.2 (Compatível com Gradio 6.x)
+# BUILD UI PRINCIPAL V5.3 (Compatível com Gradio 6.x)
 # ============================================================
+
+def test_image_access(key):
+    item = LIBRARY.get_checkpoint(key)
+    source = item["source"]
+    if cached_checkpoint(source, arch=item.get("arch", "")):
+        return "Modelo disponível no disco."
+    if source.startswith("http") or os.path.isabs(source):
+        return "Verifique o link ou o arquivo na Biblioteca."
+    try:
+        return check_hub_access(source)
+    except ValueError as exc:
+        return str(exc)
+
+
+def apply_hf_token(token):
+    token = (token or "").strip()
+    if not token:
+        return "", "Informe um token de leitura."
+    try:
+        from huggingface_hub import HfApi
+        HfApi().whoami(token=token)
+    except Exception:
+        return "", "Não foi possível validar o token. Confira a conexão e a chave."
+    os.environ["HF_TOKEN"] = token
+    return "", "Hugging Face autenticado nesta sessão. Verifique a permissão do modelo na aba Criar."
+
 
 def build_ui() -> gr.Blocks:
     default_pos_name = "Vazio (100% Manual)"
@@ -720,10 +781,10 @@ def build_ui() -> gr.Blocks:
         else "Economizar VRAM (CPU Offload — opcional na L4/A100 24GB+)"
     )
 
-    with gr.Blocks(title="Dolly Studio 5.2", fill_width=True) as demo:
+    with gr.Blocks(title="Dolly Studio 5.3", fill_width=True) as demo:
         gr.HTML(
             f'<div class="dolly-head"><b>Dolly <span>Studio</span></b>'
-            f'<small>5.2 · Pony / DiT Imagem &amp; Wan 2.2 / MiniMax H3 Vídeo &nbsp; / &nbsp; {escape(ENGINE.gpu_name)}'
+            f'<small>5.3 &nbsp; · &nbsp; {escape(ENGINE.gpu_name)}'
             f'{" · %.0f GB" % ENGINE.vram_gb if ENGINE.vram_gb else ""}</small></div>'
         )
 
@@ -753,6 +814,11 @@ def build_ui() -> gr.Blocks:
                             preload_btn = gr.Button(
                                 "Pré-carregar na GPU", size="sm", scale=0, min_width=145, elem_id="preload"
                             )
+
+                            access_btn = gr.Button("Verificar acesso", size="sm", scale=0)
+                        access_status = gr.Markdown("")
+                        access_btn.click(test_image_access, ckpt_dd, access_status, queue=False)
+                        ckpt_dd.change(lambda k: "Krea 2 exige autorização da conta e HF_TOKEN. Use Verificar acesso." if k == "krea_2_turbo" else "", ckpt_dd, access_status, queue=False)
 
                         with gr.Accordion("LoRAs simultâneos · 0/4", open=False, elem_id="lora-panel") as lora_panel:
                             with gr.Row():
@@ -802,6 +868,7 @@ def build_ui() -> gr.Blocks:
                             label="Prompt (suporta __wildcards__ e PT→EN)",
                             lines=5,
                             max_lines=12,
+                            value="A young adult woman posing alone in her bedroom, relaxed expression, casual outfit, soft natural light from the window, realistic photography, detailed background.",
                             placeholder="Descreva a imagem que você quer criar…",
                             elem_id="mainprompt",
                         )
@@ -955,7 +1022,7 @@ def build_ui() -> gr.Blocks:
             edit_gallery = gr.Gallery(label="Resultado", columns=1, height=520, render=False)
             edit_to_video = gr.Button("🎬 Animar Edição", render=False)
 
-            # ==================== ABA 2: VÍDEO (Destaque V5.2) ====================
+            # ==================== ABA 2: VÍDEO (Destaque V5.3) ====================
             with gr.Tab("Vídeo", id="video") as video_tab:
                 build_video(
                     GPU_QUEUE,
@@ -970,6 +1037,83 @@ def build_ui() -> gr.Blocks:
                 )
 
             # ==================== ABA 3: EDITAR & INPAINT ====================
+            with gr.Tab("Referência", id="reference"):
+                gr.Markdown("Escolha um modelo SDXL ou Pony em **Criar**. Envie a referência e descreva a nova cena.")
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        ref_mode = gr.Radio(
+                            choices=[
+                                ("Rosto/Pessoa (Plus-Face)", "face"),
+                                ("Carro/Objeto/Estilo (Plus)", "plus"),
+                            ],
+                            value="face",
+                            label="Tipo de Referência",
+                        )
+                        ref_image = gr.Image(type="pil", label="Imagem de Referência", height=260)
+                        with gr.Row():
+                            auto_crop = gr.Checkbox(value=True, label="Recortar rosto automaticamente")
+                            ip_scale = gr.Slider(0.15, 1.0, value=0.65, step=0.05, label="Fidelidade")
+                        with gr.Accordion("Aplicar em uma foto de destino", open=False):
+                            target_editor = gr.ImageEditor(
+                                type="pil", label="(Opcional) Foto Destino — pinte região", height=300
+                            )
+                        ref_prompt = gr.Textbox(
+                            label="Descrição da Cena/Iluminação (PT, EN ou __wildcards__)",
+                            lines=3,
+                        )
+                        with gr.Row():
+                            ref_res = gr.Dropdown(
+                                choices=[c for c in RESOLUTION_CHOICES if c[1] != "custom"],
+                                value="port_896",
+                                label="Formato (Nova Cena)",
+                            )
+                            target_strength = gr.Slider(
+                                0.30, 0.95, value=0.75, step=0.05, label="Força no Destino"
+                            )
+                            ref_translate = gr.Checkbox(value=True, label="Traduzir PT → EN")
+                        ref_btn = gr.Button("Gerar com Referência", variant="primary")
+                    with gr.Column(scale=1):
+                        ref_gallery = gr.Gallery(label="Resultado", columns=1, height=540)
+                        with gr.Accordion("Detalhes da geração", open=False):
+                            ref_status = gr.Textbox(label="Log IP-Adapter", lines=5, interactive=False)
+    
+            with gr.Tab("Composição", id="composition"):
+                gr.Markdown("Descreva o cenário comum e escolha onde cada sujeito aparece.")
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        multi_scene = gr.Textbox(label="Cenário/Iluminação (comum)", lines=2)
+                        multi_layout = gr.Radio(
+                            choices=[
+                                ("Lado a Lado (A:Esq|B:Dir)", "left_right"),
+                                ("Primeiro Plano + Fundo (A:Centro|B:Fundo)", "center_bg"),
+                                ("Superior + Inferior (A:Cima|B:Baixo)", "top_bottom"),
+                            ],
+                            value="left_right",
+                            label="Divisão Espacial",
+                        )
+                        with gr.Row():
+                            multi_sub_a = gr.Textbox(label="Sujeito A (ex.: Pessoa)", lines=3)
+                            multi_sub_b = gr.Textbox(label="Sujeito B (ex.: Carro/Objeto)", lines=3)
+                        with gr.Row():
+                            multi_res = gr.Dropdown(
+                                choices=[c for c in RESOLUTION_CHOICES if c[1] != "custom"],
+                                value="land_1152",
+                                label="Formato",
+                            )
+                            multi_strength = gr.Slider(
+                                0.35, 0.78, value=0.58, step=0.02, label="Força Refino Zona"
+                            )
+                        with gr.Row():
+                            multi_translate = gr.Checkbox(value=True, label="Traduzir PT → EN")
+                            multi_face_fix = gr.Checkbox(value=True, label="Auto-Fix Rosto")
+                        multi_btn = gr.Button("Compor Cena Multi-Sujeito", variant="primary")
+                    with gr.Column(scale=1):
+                        multi_gallery = gr.Gallery(
+                            label="Evolução (1.Base → 2.Zona A → 3.Final)", columns=2, height=540
+                        )
+                        with gr.Accordion("Detalhes da composição", open=False):
+                            multi_status = gr.Textbox(label="Log Multi-Sujeito", lines=4, interactive=False)
+    
             with gr.Tab("Editar", id="editor"):
                 gr.Markdown(
                     "Usa **Modelo SDXL/Pony** e **LoRA 1** da Aba Criar. Pinte a área para Inpaint ou transforme toda a imagem (Img2Img)."
@@ -1004,7 +1148,7 @@ def build_ui() -> gr.Blocks:
                         edit_to_video.render()
                         edit_status = gr.Textbox(label="Log de Edição", lines=4, interactive=False)
 
-            # ==================== ABA 4: BIBLIOTECA UNIFICADA V5.2 ====================
+            # ==================== ABA 4: BIBLIOTECA UNIFICADA V5.3 ====================
             with gr.Tab("Biblioteca", id="library") as library_tab:
                 lib_status = gr.Textbox(
                     label="Status da Biblioteca",
@@ -1015,20 +1159,19 @@ def build_ui() -> gr.Blocks:
                     placeholder="Gerencie pré-downloads, cadastre ou edite Modelos e LoRAs de Imagem e Vídeo.",
                 )
 
-                with gr.Tabs():
+                with gr.Tabs(elem_id="asset-library"):
                     # ----- SUB-ABA BIBLIOTECA 1: CENTRAL DE PRÉ-DOWNLOAD -----
-                    with gr.Tab("📥 Central de Pré-Download"):
-                        library_downloads = transfer_panel(library_tab, "library")
+                    with gr.Tab("Downloads") as downloads_tab:
+                        library_downloads = transfer_panel(downloads_tab, "library")
+                        library_tab.select(library_downloads[0], library_downloads[1], library_downloads[2],
+                                           queue=False, show_progress="hidden")
 
                     # ----- SUB-ABA BIBLIOTECA 2: LORAS DE VÍDEO (CADASTRO + EDIÇÃO/AGRUPAMENTO) -----
-                    with gr.Tab("🎬 LoRAs de Vídeo"):
+                    with gr.Tab("LoRAs de vídeo"):
                         with gr.Row(equal_height=False):
                             # Coluna Esquerda: Cadastrar LoRA de Vídeo (URL ou Arquivo)
                             with gr.Column(scale=1):
-                                gr.Markdown(
-                                    "### ➕ Cadastrar LoRA de Vídeo (URL ou Arquivo)\n"
-                                    "Compatível com links diretos do **Civitai (.com / .red)**, **Hugging Face** ou `.safetensors` local."
-                                )
+                                gr.Markdown("### Cadastrar LoRA")
                                 with gr.Row():
                                     vl_new_name = gr.Textbox(
                                         label="Nome / Apelido",
@@ -1039,7 +1182,7 @@ def build_ui() -> gr.Blocks:
                                         choices=get_all_video_lora_groups(),
                                         value="Geral",
                                         allow_custom_value=True,
-                                        label="Grupo / Agrupamento",
+                                        label="Grupo",
                                         scale=2,
                                     )
                                 with gr.Row():
@@ -1051,14 +1194,14 @@ def build_ui() -> gr.Blocks:
                                     vl_new_target = gr.Dropdown(
                                         choices=get_video_target_model_choices(VideoModelFamily.WAN.value),
                                         value="Todos da família",
-                                        allow_custom_value=True,
+                                        allow_custom_value=False,
                                         label="Modelo / Variante Alvo",
                                     )
                                 with gr.Row():
                                     vl_new_mode = gr.Dropdown(
                                         choices=["Ambos", "Texto", "Imagem"],
                                         value="Ambos",
-                                        label="Entrada Compatível",
+                                        label="Entrada de vídeo",
                                     )
                                     vl_new_weight = gr.Slider(
                                         0.05, 1.5, value=0.75, step=0.05, label="Peso Padrão"
@@ -1066,7 +1209,7 @@ def build_ui() -> gr.Blocks:
                                     vl_new_scope = gr.Dropdown(
                                         choices=VIDEO_LORA_SCOPE_CHOICES,
                                         value="video",
-                                        label="Escopo",
+                                        label="Exibir nos downloads de",
                                     )
                                 vl_new_triggers = gr.Textbox(
                                     label="Trigger Words (opcional — extraídas automaticamente do arquivo)",
@@ -1078,21 +1221,18 @@ def build_ui() -> gr.Blocks:
                                 )
                                 vl_new_file = gr.File(
                                     label="Ou envie arquivo .safetensors local",
-                                    file_types=[".safetensors"],
+                                    file_types=[".safetensors"], height=100,
                                 )
                                 vl_new_validate = gr.Checkbox(
                                     value=True,
-                                    label="Baixar, validar tensores e extrair triggers agora (desmarque p/ apenas catalogar URL e pré-baixar depois)",
+                                    label="Baixar e validar o link agora",
                                 )
                                 vl_add_btn = gr.Button("💾 Salvar LoRA de Vídeo", variant="primary")
                                 vl_add_msg = gr.Markdown("")
 
                             # Coluna Direita: Editar / Catalogar / Agrupar LoRAs de Vídeo
                             with gr.Column(scale=1):
-                                gr.Markdown(
-                                    "### ✏️ Editar & Catalogar LoRA de Vídeo\n"
-                                    "Organize por **família**, **modelo específico**, **agrupamento**, **triggers** e **peso padrão**."
-                                )
+                                gr.Markdown("### Editar LoRA")
                                 with gr.Row():
                                     vl_filter_fam = gr.Dropdown(
                                         choices=["Todas", *[f.value for f in VideoModelFamily]],
@@ -1116,7 +1256,7 @@ def build_ui() -> gr.Blocks:
                                         choices=get_all_video_lora_groups(),
                                         value="Geral",
                                         allow_custom_value=True,
-                                        label="Grupo / Agrupamento",
+                                        label="Grupo",
                                     )
                                 vl_edit_source = gr.Textbox(
                                     label="URL de Origem (opcional se já baixado em disco)"
@@ -1130,7 +1270,7 @@ def build_ui() -> gr.Blocks:
                                     vl_edit_target = gr.Dropdown(
                                         choices=get_video_target_model_choices(),
                                         value="Todos da família",
-                                        allow_custom_value=True,
+                                        allow_custom_value=False,
                                         label="Modelo Alvo",
                                     )
                                 with gr.Row():
@@ -1145,7 +1285,7 @@ def build_ui() -> gr.Blocks:
                                     vl_edit_scope = gr.Dropdown(
                                         choices=VIDEO_LORA_SCOPE_CHOICES,
                                         value="video",
-                                        label="Escopo",
+                                        label="Exibir nos downloads de",
                                     )
                                 vl_edit_triggers = gr.Textbox(label="Trigger Words (vírgula)", lines=2)
                                 vl_edit_notes = gr.Textbox(label="Notas / Observações", lines=1)
@@ -1156,24 +1296,25 @@ def build_ui() -> gr.Blocks:
                                 vl_edit_msg = gr.Markdown("")
 
                     # ----- SUB-ABA BIBLIOTECA 3: MODELOS & LORAS DE IMAGEM -----
-                    with gr.Tab("🎨 Modelos & LoRAs de Imagem"):
+                    with gr.Tab("Imagem"):
                         with gr.Row(equal_height=False):
                             with gr.Column(scale=1):
-                                gr.Markdown("### ➕ Cadastrar Modelo de Imagem (SDXL/Pony ou DiT)")
-                                with gr.Row():
-                                    new_ckpt_name = gr.Textbox(
-                                        label="Apelido", placeholder="Ex.: Pony Realism / FLUX Custom"
+                                with gr.Accordion("Cadastrar modelo de imagem", open=False):
+                                    gr.Markdown("SDXL, Pony ou DiT")
+                                    with gr.Row():
+                                        new_ckpt_name = gr.Textbox(
+                                            label="Apelido", placeholder="Ex.: Pony Realism / FLUX Custom"
+                                        )
+                                        new_ckpt_family = gr.Dropdown(
+                                            choices=CHECKPOINT_FAMILIES, value="Pony", label="Família"
+                                        )
+                                    new_ckpt_src = gr.Textbox(
+                                        label="URL Civitai/HF, Repo autor/modelo ou .safetensors",
+                                        placeholder="https://civitai.com/api/download/models/... ou autor/repo",
                                     )
-                                    new_ckpt_family = gr.Dropdown(
-                                        choices=CHECKPOINT_FAMILIES, value="Pony", label="Família"
-                                    )
-                                new_ckpt_src = gr.Textbox(
-                                    label="URL Civitai/HF, Repo autor/modelo ou .safetensors",
-                                    placeholder="https://civitai.com/api/download/models/... ou autor/repo",
-                                )
-                                new_ckpt_validate = gr.Checkbox(value=False, label="Baixar e validar agora")
-                                add_ckpt_btn = gr.Button("Salvar Checkpoint", variant="primary")
-
+                                    new_ckpt_validate = gr.Checkbox(value=False, label="Baixar e validar agora")
+                                    add_ckpt_btn = gr.Button("Salvar Checkpoint", variant="primary")
+    
                                 gr.Markdown("---")
                                 gr.Markdown("### ➕ Cadastrar LoRA de Imagem")
                                 with gr.Row():
@@ -1184,7 +1325,7 @@ def build_ui() -> gr.Blocks:
                                         choices=LORA_GROUP_CHOICES,
                                         value="Geral",
                                         allow_custom_value=True,
-                                        label="Grupo / Agrupamento",
+                                        label="Grupo",
                                     )
                                 new_lora_src = gr.Textbox(
                                     label="URL Civitai/HF ou .safetensors",
@@ -1198,11 +1339,12 @@ def build_ui() -> gr.Blocks:
                                     )
                                     new_lora_w = gr.Slider(0.1, 1.5, value=0.85, step=0.05, label="Peso Padrão")
                                     new_lora_scope = gr.Dropdown(
-                                        choices=LORA_SCOPE_CHOICES, value="image", label="Escopo"
+                                        choices=LORA_SCOPE_CHOICES, value="image", label="Exibir nos downloads de"
                                     )
+                                new_lora_file = gr.File(label="Ou envie o arquivo", file_types=[".safetensors"], type="filepath", height=100)
                                 new_lora_validate = gr.Checkbox(
                                     value=True,
-                                    label="Baixar, detectar família e extrair triggers agora (desmarque p/ pré-baixar depois)",
+                                    label="Baixar e validar o link agora",
                                 )
                                 new_lora_triggers = gr.Textbox(
                                     label="Trigger Words (opcional)", placeholder="Ex.: score_9, purple cape"
@@ -1223,7 +1365,7 @@ def build_ui() -> gr.Blocks:
                                         choices=LORA_GROUP_CHOICES,
                                         value="Geral",
                                         allow_custom_value=True,
-                                        label="Grupo / Agrupamento",
+                                        label="Grupo",
                                     )
                                 edit_source = gr.Textbox(label="Link ou caminho")
                                 with gr.Row():
@@ -1232,7 +1374,7 @@ def build_ui() -> gr.Blocks:
                                         LORA_FAMILY_CHOICES, value="Não identificada", label="Família"
                                     )
                                     edit_scope = gr.Dropdown(
-                                        choices=LORA_SCOPE_CHOICES, value="image", label="Escopo"
+                                        choices=LORA_SCOPE_CHOICES, value="image", label="Exibir nos downloads de"
                                     )
                                 edit_triggers = gr.Textbox(
                                     label="Triggers (vírgula)", lines=2, elem_id="edit-tags"
@@ -1262,7 +1404,7 @@ def build_ui() -> gr.Blocks:
                                         save_pos_btn = gr.Button("Salvar Preset")
 
                     # ----- SUB-ABA BIBLIOTECA 4: CATÁLOGO & BACKUP (.ZIP) -----
-                    with gr.Tab("📊 Catálogo & Backup"):
+                    with gr.Tab("Catálogo e backup"):
                         lib_summary = gr.HTML(LIBRARY.summary_html(), elem_id="compatibility")
                         with gr.Row():
                             export_lib_btn = gr.DownloadButton(
@@ -1279,84 +1421,11 @@ def build_ui() -> gr.Blocks:
                             merge_btn = gr.Button("Mesclar backup com biblioteca")
 
             # ==================== ABAS ARQUIVADAS (MANTIDAS VISÍVEIS, ZERO CUSTO EM BACKGROUND) ====================
-            with gr.Tab("Referência", id="reference"):
-                gr.Markdown("Usa **Modelo SDXL/Pony** + **IP-Adapter ViT-H** (carregado apenas sob demanda ao clicar em gerar).")
-                with gr.Row():
-                    with gr.Column(scale=1):
-                        ref_mode = gr.Radio(
-                            choices=[
-                                ("Rosto/Pessoa (Plus-Face)", "face"),
-                                ("Carro/Objeto/Estilo (Plus)", "plus"),
-                            ],
-                            value="face",
-                            label="Tipo de Referência",
-                        )
-                        ref_image = gr.Image(type="pil", label="Imagem de Referência", height=260)
-                        with gr.Row():
-                            auto_crop = gr.Checkbox(value=True, label="Recortar rosto automaticamente")
-                            ip_scale = gr.Slider(0.15, 1.0, value=0.65, step=0.05, label="Fidelidade")
-                        target_editor = gr.ImageEditor(
-                            type="pil", label="(Opcional) Foto Destino — pinte região", height=300
-                        )
-                        ref_prompt = gr.Textbox(
-                            label="Descrição da Cena/Iluminação (PT, EN ou __wildcards__)",
-                            lines=3,
-                        )
-                        with gr.Row():
-                            ref_res = gr.Dropdown(
-                                choices=[c for c in RESOLUTION_CHOICES if c[1] != "custom"],
-                                value="port_896",
-                                label="Formato (Nova Cena)",
-                            )
-                            target_strength = gr.Slider(
-                                0.30, 0.95, value=0.75, step=0.05, label="Força no Destino"
-                            )
-                            ref_translate = gr.Checkbox(value=True, label="Traduzir PT → EN")
-                        ref_btn = gr.Button("Gerar com Referência", variant="primary")
-                    with gr.Column(scale=1):
-                        ref_gallery = gr.Gallery(label="Resultado", columns=1, height=540)
-                        ref_status = gr.Textbox(label="Log IP-Adapter", lines=5, interactive=False)
-
-            with gr.Tab("Composição", id="composition"):
-                gr.Markdown("Separa dois elementos em zonas isoladas (carregado apenas sob demanda).")
-                with gr.Row():
-                    with gr.Column(scale=1):
-                        multi_scene = gr.Textbox(label="Cenário/Iluminação (comum)", lines=2)
-                        multi_layout = gr.Radio(
-                            choices=[
-                                ("Lado a Lado (A:Esq|B:Dir)", "left_right"),
-                                ("Primeiro Plano + Fundo (A:Centro|B:Fundo)", "center_bg"),
-                                ("Superior + Inferior (A:Cima|B:Baixo)", "top_bottom"),
-                            ],
-                            value="left_right",
-                            label="Divisão Espacial",
-                        )
-                        multi_sub_a = gr.Textbox(label="Sujeito A (ex.: Pessoa)", lines=3)
-                        multi_sub_b = gr.Textbox(label="Sujeito B (ex.: Carro/Objeto)", lines=3)
-                        with gr.Row():
-                            multi_res = gr.Dropdown(
-                                choices=[c for c in RESOLUTION_CHOICES if c[1] != "custom"],
-                                value="land_1152",
-                                label="Formato",
-                            )
-                            multi_strength = gr.Slider(
-                                0.35, 0.78, value=0.58, step=0.02, label="Força Refino Zona"
-                            )
-                        with gr.Row():
-                            multi_translate = gr.Checkbox(value=True, label="Traduzir PT → EN")
-                            multi_face_fix = gr.Checkbox(value=True, label="Auto-Fix Rosto")
-                        multi_btn = gr.Button("Compor Cena Multi-Sujeito", variant="primary")
-                    with gr.Column(scale=1):
-                        multi_gallery = gr.Gallery(
-                            label="Evolução (1.Base → 2.Zona A → 3.Final)", columns=2, height=540
-                        )
-                        multi_status = gr.Textbox(label="Log Multi-Sujeito", lines=4, interactive=False)
-
             with gr.Tab("Sistema", id="system") as system_tab:
-                gr.Markdown("Controles técnicos, chaves API (.com / .red) e limpeza de memória (sem timers em background).")
+                gr.Markdown("Os ajustes de renderização se aplicam a **Editar**, **Referência** e **Composição**.")
                 with gr.Row():
                     with gr.Column(scale=1):
-                        gr.Markdown("### Parâmetros Globais de Renderização (Editar / Referência / Composição)")
+                        gr.Markdown("### Renderização")
                         with gr.Row():
                             manual_accel = gr.Dropdown(
                                 choices=ACCEL_CHOICES, value="none", label="Acelerador"
@@ -1368,26 +1437,27 @@ def build_ui() -> gr.Blocks:
                             manual_steps = gr.Slider(4, 50, value=28, step=1, label="Passos")
                             manual_cfg = gr.Slider(1.0, 12.0, value=5.5, step=0.1, label="CFG Scale")
                             other_seed = gr.Number(value=-1, precision=0, label="Seed (-1 = aleatória)")
-                        negative_base = gr.Textbox(
-                            label="Prompt Negativo Base",
-                            lines=2,
-                            value="low quality, worst quality, blurry, watermark, text, deformed, bad anatomy, extra limbs",
-                        )
-                        with gr.Row():
-                            anatomy_boost = gr.Checkbox(value=True, label="Reforço anatomia automático")
-                            use_family_tags = gr.Checkbox(
-                                value=True, label="Auto-tags Família (Pony/Illustrious/NoobAI)"
+                        with gr.Accordion("Prompt negativo, saída e memória", open=False):
+                            negative_base = gr.Textbox(
+                                label="Prompt Negativo Base",
+                                lines=2,
+                                value="low quality, worst quality, blurry, watermark, text, deformed, bad anatomy, extra limbs",
                             )
-                        with gr.Row():
-                            img_format = gr.Radio(["PNG", "JPEG", "WEBP"], value="PNG", label="Formato Saída")
-                            img_quality = gr.Slider(70, 100, value=95, step=1, label="Qualidade JPG/WEBP")
-                        with gr.Row():
-                            use_offload = gr.Checkbox(value=ENGINE.recommended_offload, label=offload_label)
-                            use_vae_fp16_fix = gr.Checkbox(
-                                value=False, label="VAE FP16-Fix na T4 (decode rápido)"
-                            )
+                            with gr.Row():
+                                anatomy_boost = gr.Checkbox(value=True, label="Reforço anatomia automático")
+                                use_family_tags = gr.Checkbox(
+                                    value=True, label="Auto-tags Família (Pony/Illustrious/NoobAI)"
+                                )
+                            with gr.Row():
+                                img_format = gr.Radio(["PNG", "JPEG", "WEBP"], value="PNG", label="Formato Saída")
+                                img_quality = gr.Slider(70, 100, value=95, step=1, label="Qualidade JPG/WEBP")
+                            with gr.Row():
+                                use_offload = gr.Checkbox(value=ENGINE.recommended_offload, label=offload_label)
+                                use_vae_fp16_fix = gr.Checkbox(
+                                    value=False, label="VAE FP16-Fix na T4 (decode rápido)"
+                                )
                     with gr.Column(scale=1):
-                        gr.Markdown("### Telemetria Sob Demanda & Manutenção")
+                        gr.Markdown("### Memória e armazenamento")
                         sys_status = gr.Textbox(
                             label="Telemetria (clique em Atualizar Telemetria ou abra esta aba)",
                             value=f"GPU: {ENGINE.gpu_name} ({ENGINE.vram_gb:.1f} GB) — Clique em 'Atualizar Telemetria' para inspecionar disco e VRAM.",
@@ -1398,18 +1468,25 @@ def build_ui() -> gr.Blocks:
                             refresh_sys_btn = gr.Button("Atualizar Telemetria")
                             clear_vram_btn = gr.Button("Limpar VRAM (Imagem + Vídeo)", variant="stop")
                             clear_disk_btn = gr.Button("Limpar Cache Disco")
-                        gr.Markdown("### Autenticação Civitai (.com e .red — roteamento automático)")
-                        with gr.Row():
-                            civitai_token_in = gr.Textbox(
-                                label="API Key civitai.com", placeholder="Chave .com (só RAM)", type="password"
-                            )
-                            civitai_red_token_in = gr.Textbox(
-                                label="API Key civitai.red", placeholder="Chave .red (só RAM)", type="password"
-                            )
-                        apply_token_btn = gr.Button("Aplicar Chaves")
-                        with gr.Row():
-                            preload_face_btn = gr.Button("Pré-baixar IP-Adapter Face")
-                            preload_plus_btn = gr.Button("Pré-baixar IP-Adapter Plus")
+                        with gr.Accordion("Hugging Face · acesso a modelos", open=False):
+                            gr.Markdown("Prefira **HF_TOKEN** nos Secrets do Colab. Para modelos restritos, aceite os termos com a mesma conta. A chave vale para toda a sessão do servidor.")
+                            hf_key = gr.Textbox(type="password", label="Token de leitura")
+                            hf_apply = gr.Button("Validar e usar nesta sessão")
+                            hf_msg = gr.Markdown("HF_TOKEN configurado." if os.environ.get("HF_TOKEN") else "Nenhum HF_TOKEN configurado.")
+                            hf_apply.click(apply_hf_token, hf_key, [hf_key, hf_msg], queue=False, api_visibility="private")
+                        with gr.Accordion("Chaves Civitai e modelos de referência", open=False):
+                            gr.Markdown("### Autenticação Civitai (.com e .red — roteamento automático)")
+                            with gr.Row():
+                                civitai_token_in = gr.Textbox(
+                                    label="API Key civitai.com", placeholder="Chave .com (só RAM)", type="password"
+                                )
+                                civitai_red_token_in = gr.Textbox(
+                                    label="API Key civitai.red", placeholder="Chave .red (só RAM)", type="password"
+                                )
+                            apply_token_btn = gr.Button("Aplicar Chaves")
+                            with gr.Row():
+                                preload_face_btn = gr.Button("Pré-baixar IP-Adapter Face")
+                                preload_plus_btn = gr.Button("Pré-baixar IP-Adapter Plus")
                         drive_toggle = gr.Checkbox(
                             value=False, label="Salvar imagens automaticamente no Google Drive"
                         )
@@ -1441,7 +1518,7 @@ def build_ui() -> gr.Blocks:
             vl_new_target,
             queue=False,
         )
-        vl_edit_family.change(
+        vl_edit_family.input(
             lambda f: gr.update(choices=get_video_target_model_choices(f), value="Todos da família"),
             vl_edit_family,
             vl_edit_target,
@@ -1455,7 +1532,7 @@ def build_ui() -> gr.Blocks:
             queue=False,
         )
         video_entry.change(
-            get_video_lora_edit_fields,
+            library_video_fields,
             video_entry,
             [
                 vl_edit_name,
@@ -1510,14 +1587,14 @@ def build_ui() -> gr.Blocks:
             ],
             [video_entry, vl_filter_grp, vl_new_group, export_lib_btn, lib_summary, vl_edit_msg],
             queue=False,
-        ).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
+        ).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
 
         vl_predownload_btn.click(
             handle_enqueue_single_video_lora,
             video_entry,
             vl_edit_msg,
             queue=False,
-        ).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
+        ).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
 
         video_removed = vl_remove_btn.click(
             forget_video_lora,
@@ -1536,7 +1613,7 @@ def build_ui() -> gr.Blocks:
                 ),
                 outputs=[export_lib_btn, lib_summary, vl_filter_grp, vl_edit_group],
                 queue=False,
-            ).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
+            ).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
 
         library_tab.select(
             lambda fam, grp, cur: _filter_video_lora_dropdown(fam, grp, cur),
@@ -1890,11 +1967,15 @@ def build_ui() -> gr.Blocks:
             fn=handle_add_checkpoint,
             inputs=[new_ckpt_name, new_ckpt_src, new_ckpt_family, new_ckpt_validate, lora_dd],
             outputs=lib_common_out + [compat_banner_md, new_ckpt_name, new_ckpt_src, lib_status],
-        ).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
+        ).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
+
+        def add_image_asset(*args):
+            result = handle_add_lora(*args)
+            return (*result, gr.update() if result[-1].startswith("ERRO:") else None)
 
         add_lora_btn.click(
             **GPU_QUEUE,
-            fn=handle_add_lora,
+            fn=add_image_asset,
             inputs=[
                 new_lora_name,
                 new_lora_src,
@@ -1905,6 +1986,7 @@ def build_ui() -> gr.Blocks:
                 ckpt_dd,
                 new_lora_group,
                 new_lora_scope,
+                new_lora_file,
             ],
             outputs=lib_common_out
             + [
@@ -1915,8 +1997,9 @@ def build_ui() -> gr.Blocks:
                 new_lora_src,
                 new_lora_triggers,
                 lib_status,
+                new_lora_file,
             ],
-        ).then(**refresh_slots).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
+        ).then(**refresh_slots).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
 
         save_lora_changes.click(
             **GPU_QUEUE,
@@ -1935,7 +2018,7 @@ def build_ui() -> gr.Blocks:
                 edit_scope,
             ],
             outputs=lib_common_out + [lora_weight_slider, lora_hint_md, compat_banner_md, lib_status],
-        ).then(**refresh_slots).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
+        ).then(**refresh_slots).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
 
         reclassify_btn.click(
             **GPU_QUEUE,
@@ -1949,14 +2032,14 @@ def build_ui() -> gr.Blocks:
             fn=handle_remove_checkpoint,
             inputs=[rem_ckpt_dd, lora_dd],
             outputs=lib_common_out + [compat_banner_md, lib_status],
-        ).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
+        ).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
 
         rem_lora_btn.click(
             **GPU_QUEUE,
             fn=handle_remove_lora,
             inputs=[rem_lora_dd, ckpt_dd],
             outputs=lib_common_out + [lora_weight_slider, lora_hint_md, compat_banner_md, lib_status],
-        ).then(**refresh_slots).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
+        ).then(**refresh_slots).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
 
         save_pos_btn.click(
             **GPU_QUEUE,
@@ -1971,7 +2054,7 @@ def build_ui() -> gr.Blocks:
             inputs=[import_lib_file],
             outputs=lib_common_out + [import_lib_file, lib_status],
         ).then(fn=recipe_choices, outputs=recipe_dd, queue=False).then(**refresh_slots).then(
-            fn=library_downloads[0], outputs=library_downloads[1], queue=False
+            fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False
         )
 
         demo.load(
@@ -1988,7 +2071,7 @@ def build_ui() -> gr.Blocks:
                 f"Cadastros atualizados. {LIBRARY.sync_status}",
             ),
             outputs=lib_common_out + [recipe_dd, lib_status],
-        ).then(**refresh_slots).then(fn=library_downloads[0], outputs=library_downloads[1], queue=False)
+        ).then(**refresh_slots).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
 
         # ==================== EVENTOS SISTEMA ====================
         apply_token_btn.click(
@@ -2077,12 +2160,15 @@ STUDIO_CSS = """
 #results, #video-result { border-radius:14px; }
 #video-model-dd { font-weight:600; }
 #model-support { font-size:0.86rem; line-height:1.45; padding:4px 8px; }
+#asset-library > .tabitem { padding: 16px 10px; }
+#asset-library h3 { font-size: 17px; color: var(--body-text-color); }
+@media(max-width:900px){ #viewer, #video-viewer { position: static; } #video-controls, #video-viewer { min-width: min(100%, 330px) !important; } }
 @media(max-width:760px){ #workspace, #video-workspace { gap:14px; } #results, #video-result { height:320px !important; } }
 """
 
 
 def launch_app(share: Optional[bool] = None, inline: Optional[bool] = None):
-    """Inicializa e publica a interface Gradio 6.x do Dolly Studio 5.2 com fila serializada de GPU."""
+    """Inicializa e publica a interface Gradio 6.x do Dolly Studio 5.3 com fila serializada de GPU."""
     demo = build_ui()
     is_public = (os.getenv("DOLLY_PUBLIC", "1") == "1") if share is None else bool(share)
     is_inline = (not is_public) if inline is None else bool(inline)

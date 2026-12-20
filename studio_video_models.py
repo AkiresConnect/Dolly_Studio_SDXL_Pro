@@ -1,4 +1,4 @@
-"""Modelos de vídeo V5.2 — Registry focado em Wan 2.2 e MiniMax H3 (sem modelos de imagem misturados ou legados obsoletos)."""
+"""Modelos de vídeo V5.3 — Registry focado em Wan 2.2 e MiniMax H3 (sem modelos de imagem misturados ou legados obsoletos)."""
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
@@ -56,7 +56,7 @@ class VideoModelSpec:
 
 
 # ============================================================
-# REGISTRY V5.2 — FOCO MÁXIMO EM WAN 2.2 E MINIMAX H3
+# REGISTRY V5.3 — FOCO MÁXIMO EM WAN 2.2 E MINIMAX H3
 # ============================================================
 
 VIDEO_MODELS: Dict[str, VideoModelSpec] = {
@@ -225,13 +225,9 @@ LEGACY_MODEL_ALIASES: Dict[str, str] = {
     "Wan 2.2 · A14B": "wan22_t2v_14b",
     "Wan 2.2 · T2V · 14B": "wan22_t2v_14b",
     "Wan 2.2 · I2V · 14B": "wan22_i2v_14b",
-    "wan21_t2v_14b": "wan22_t2v_14b",
-    "wan21_i2v_14b": "wan22_i2v_14b",
     "MiniMax H3": "minimax_h3",
     "⭐ MiniMax H3 · Vídeo + Áudio (T2VA / Keyframes)": "minimax_h3",
     "LTX Video · 2.0": "ltx_video_2",
-    "ltx_video_095": "ltx_video_2",
-    "LTX Video · 0.9.5": "ltx_video_2",
     "HunyuanVideo": "hunyuan_video",
 }
 
