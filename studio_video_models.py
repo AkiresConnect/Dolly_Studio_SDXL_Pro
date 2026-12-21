@@ -1,4 +1,4 @@
-"""Modelos de vídeo V5.3 — Registry focado em Wan 2.2 e MiniMax H3 (sem modelos de imagem misturados ou legados obsoletos)."""
+"""Modelos de vídeo V5.4 — Registry focado em Wan 2.2 e MiniMax H3 (sem modelos de imagem misturados ou legados obsoletos)."""
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
@@ -56,7 +56,7 @@ class VideoModelSpec:
 
 
 # ============================================================
-# REGISTRY V5.3 — FOCO MÁXIMO EM WAN 2.2 E MINIMAX H3
+# REGISTRY V5.4 — FOCO MÁXIMO EM WAN 2.2 E MINIMAX H3
 # ============================================================
 
 VIDEO_MODELS: Dict[str, VideoModelSpec] = {

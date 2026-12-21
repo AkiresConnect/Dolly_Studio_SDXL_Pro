@@ -1,4 +1,4 @@
-"""Pipelines de geração de vídeo V5.3 — Foco em Wan 2.2 e MiniMax H3 (vídeo + áudio), Prompt Final editável e até 3 LoRAs com triggers."""
+"""Pipelines de geração de vídeo V5.4 — Foco em Wan 2.2 e MiniMax H3 (vídeo + áudio), Prompt Final editável e até 3 LoRAs com triggers."""
 import csv
 import hashlib
 import inspect
@@ -551,7 +551,8 @@ def generate(
         has_visual_cond = (fitted_first is not None) or (fitted_last is not None and spec_obj.is_modular)
         with monitor(stopped, lambda msg, frac: progress(.01, desc=msg)):
             report()
-            model = VIDEO_ENGINE.load_model(model_key, has_visual_cond)
+            variant_path = details.pop("_variant_path", "")
+            model = VIDEO_ENGINE.load_model(model_key, has_visual_cond, variant_path) if variant_path else VIDEO_ENGINE.load_model(model_key, has_visual_cond)
         if stopped.is_set():
             raise Cancelled()
 
@@ -624,8 +625,27 @@ def generate(
         elif accepts("output_type"):
             call_kwargs["output_type"] = "pil"
 
-        with torch.inference_mode(), watch_forward(model, stopped):
-            out = model(**call_kwargs)
+        hooks = []
+        if spec_obj.is_modular and hasattr(model, "transformer"):
+            completed = 0
+            def after_step(module, args, output):
+                nonlocal completed
+                completed += 1
+                if stopped.is_set():
+                    raise Cancelled()
+                progress(.06 + .81 * min(1, completed / k), desc=f"MiniMax H3 · passe {completed} de ~{k}")
+            hooks.append(model.transformer.register_forward_hook(after_step))
+            def decoding(*args):
+                progress(.9, desc="Decodificando vídeo e áudio…")
+            decoder = getattr(getattr(model, "vae", None), "decoder", None)
+            if decoder is not None:
+                hooks.append(decoder.register_forward_pre_hook(decoding))
+        try:
+            with torch.inference_mode(), watch_forward(model, stopped):
+                out = model(**call_kwargs)
+        finally:
+            for hook in hooks:
+                hook.remove()
         if stopped.is_set():
             raise Cancelled()
 
@@ -900,6 +920,7 @@ def run(
     request: gr.Request = None,
     progress: gr.Progress = gr.Progress(),
     automatic: bool = True,
+    checkpoint=None,
 ):
     # Compatibilidade caso request/progress tenham sido passados posicionalmente no formato legado de 21 args
     if hasattr(l3, "session_hash") or callable(w3):
@@ -938,7 +959,8 @@ def run(
     event = start_job(session)
     try:
         width, height, count, _, _ = spec(resolved_key, profile, layout, None, duration)
-        loaded = VIDEO_ENGINE.pipe is not None and VIDEO_ENGINE.model_key == resolved_key
+        variant = (checkpoint or {}).get(resolved_key, "")
+        loaded = VIDEO_ENGINE.pipe is not None and VIDEO_ENGINE.model_key == resolved_key and VIDEO_ENGINE.variant == variant
         low, summary = choose_plan(spec_obj, width, height, count, loaded)
         progress(.001, desc=summary)
         ui_log(summary)
@@ -975,7 +997,7 @@ def run(
                     camera, steps, ab, other, seconds, adapters, event, progress,
                     lora_triggers=lora_triggers, use_edited_final=bool(use_edited_final),
                     edited_pos_prompt=edited_pos_prompt or "", edited_neg_prompt=edited_neg_prompt or "",
-                    face_fix=bool(face_fix), reduced=reduced,
+                    face_fix=bool(face_fix), reduced=reduced, variant_path=variant,
                 )
                 return
             except (MemoryError, torch.cuda.OutOfMemoryError):
@@ -1020,6 +1042,7 @@ def render(
     edited_neg_prompt: str = "",
     face_fix: bool = False,
     reduced: bool = False,
+    variant_path="",
 ):
     prof_key = resolve_profile_key(profile)
     cam_key = resolve_camera_key(camera)
@@ -1077,6 +1100,8 @@ def render(
             descricao=expanded_prompt,
             prompt_final_editado=bool(use_edited_final),
             modo_economico=reduced,
+            checkpoint=Path(variant_path).name if variant_path else "original",
+            _variant_path=variant_path,
             formato=layout,
             loras=[(labels.get(Path(f).stem, nm or Path(f).name), wt) for f, wt, nm in selected],
             grupo=group,

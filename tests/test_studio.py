@@ -20,13 +20,14 @@ from PIL import Image
 sandbox = tempfile.TemporaryDirectory()
 os.environ["DOLLY_ROOT"] = sandbox.name
 torch = MagicMock()
+torch.cuda.mem_get_info.return_value = (14 * 1024**3, 15 * 1024**3)
 torch.cuda.get_device_name.return_value = "Teste"
 torch.cuda.get_device_capability.return_value = (7, 5)
 torch.cuda.get_device_properties.return_value.total_memory = 15 * 1024**3
 torch.cuda.memory_reserved.return_value = torch.cuda.memory_allocated.return_value = 0
 torch.cuda.OutOfMemoryError = MemoryError
 with patch.dict(sys.modules, {"torch": torch, "cv2": MagicMock(), "safetensors": MagicMock(),
-                              "diffusers": MagicMock(), "transformers": MagicMock()}):
+                              "diffusers": MagicMock(), "diffusers.utils": MagicMock(), "transformers": MagicMock()}):
     import studio_core as core
     import studio_ui as ui
     import studio_pipelines as flows
@@ -88,7 +89,7 @@ class TestStudio(unittest.TestCase):
         values = [c.value for c in create.inputs[:30]]
         self.assertIn("Salvo em", ui.store_creation("Padrão", *values)[1])
         for action in actions:
-            if action.fn and action.fn.__name__ in ("store_creation", "restore_creation"):
+            if action.fn and getattr(action.fn, "__name__", "") in ("store_creation", "restore_creation"):
                 out = action.fn("Padrão", *values) if action.fn is ui.store_creation else action.fn("Padrão")
                 self.assertEqual(len(out), len(action.outputs))
 
@@ -143,7 +144,8 @@ class TestStudio(unittest.TestCase):
         pipe = SimpleNamespace(_interrupt=False)
         flows._make_step_callback(None, 0, 1, 5, 0)(pipe, 0, 0, {})
         self.assertFalse(pipe._interrupt)
-        flows._make_step_callback(None, 0, 1, 5, 0, cancel_event=cancel)(pipe, 0, 0, {})
+        with self.assertRaises(InterruptedError):
+            flows._make_step_callback(None, 0, 1, 5, 0, cancel_event=cancel)(pipe, 0, 0, {})
         self.assertTrue(pipe._interrupt)
 
     def test_drive(self):
@@ -179,10 +181,14 @@ class TestStudio(unittest.TestCase):
         self.assertEqual(self.lib.get_lora(lid)["trigger_words"], "trigger")
         engine = core.StudioEngine()
         engine.pipe = MagicMock()
+        engine.pipe.get_active_adapters.return_value = ["custom"]
         engine.active_lora_signature = ((("custom", "demo"),), (.8,))
         engine.ensure_lora("none", "demo", .4, "Teste")
         engine.pipe.set_adapters.assert_called_once_with(["custom"], adapter_weights=[.4])
         engine.pipe.load_lora_weights.assert_not_called()
+        engine.pipe.get_active_adapters.return_value = []
+        with self.assertRaisesRegex(ValueError, "inativos"):
+            engine.ensure_lora("none", "demo", .6, "Teste")
 
     def test_mix(self):
         a, _ = self.lib.add_lora("A", "a", trigger_words="alpha", validate_now=False)
@@ -215,6 +221,7 @@ class TestStudio(unittest.TestCase):
         self.assertIn("anime illustration", pos)
         self.assertIn("photorealistic", neg)
 
+    @patch.dict(os.environ, {"DOLLY_CPU_TEST": "1"})
     def test_creation(self):
         pipe = MagicMock()
         pipe.tokenizer = pipe.tokenizer_2 = Tokenizer()

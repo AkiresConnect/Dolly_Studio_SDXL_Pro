@@ -1,4 +1,4 @@
-"""Interface otimizada da Aba Vídeo V5.3 — Foco em Wan 2.2 e MiniMax H3, pré-carga no topo, LoRAs agrupadas/editáveis e Prompt Final editável."""
+"""Interface otimizada da Aba Vídeo V5.4 — Foco em Wan 2.2 e MiniMax H3, pré-carga no topo, LoRAs agrupadas/editáveis e Prompt Final editável."""
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -9,7 +9,10 @@ from PIL import Image
 
 from studio_core import translate_text_pt_en, start_job, finish_job
 from studio_download import monitor, report, inspect_repo
-from studio_core import weights_root
+from studio_core import weights_root, download_with_curl, ENGINE, CACHE_DIR
+from studio_civitai import store_upload, validate_transformer
+from studio_download import DOWNLOADS
+from studio_video_core import download_video_model, MINIMAX
 from studio_guard import choose_plan
 from studio_video_core import cached_video_model, resolve
 from studio_library import LIBRARY, VIDEO_LORA_GROUP_CHOICES
@@ -61,24 +64,73 @@ from studio_wildcards import WILDCARD_MANAGER, expand_wildcards, insert_wildcard
 
 
 # ============================================================
-# FUNÇÕES AUXILIARES DA ABA VÍDEO V5.3
+# FUNÇÕES AUXILIARES DA ABA VÍDEO V5.4
 # ============================================================
 
-def forecast(name, image, profile, layout, duration):
+def video_transfer_status(name):
+    spec = get_model_spec(name)
+    job = DOWNLOADS.snapshot().get(spec.repo_id)
+    if job:
+        state, detail, _ = job
+        return f"**{state}** · {detail}", gr.update(active=DOWNLOADS.busy(spec.repo_id))
+    return ("Modelo original em disco." if cached_video_model(name) else "Modelo original sob demanda."), gr.update(active=False)
+
+
+def queue_video(name):
+    spec = get_model_spec(name)
+    if not cached_video_model(name):
+        DOWNLOADS.enqueue(spec.repo_id, spec.display_name, lambda: download_video_model(name))
+    return video_transfer_status(name)
+
+
+def stop_transfer(name):
+    DOWNLOADS.cancel(get_model_spec(name).repo_id)
+    return video_transfer_status(name)
+
+
+def import_transformer(name, url, upload, request: gr.Request = None, progress: gr.Progress = gr.Progress()):
+    if name not in (WAN, MINIMAX):
+        raise gr.Error("Checkpoint avulso disponível para Wan 2.2 TI2V 5B e MiniMax H3.")
+    if bool((url or "").strip()) == bool(upload):
+        raise gr.Error("Escolha uma origem, link ou arquivo.")
+    session = getattr(request, "session_hash", None)
+    event = start_job(session)
+    try:
+        with monitor(event, lambda msg, frac: progress(frac or 0, desc=msg)):
+            if upload:
+                path = store_upload(upload)
+            else:
+                from studio_video_library import _validate_remote_url
+                path = download_with_curl(_validate_remote_url(url), CACHE_DIR, ENGINE.civitai_token, ENGINE.civitai_red_token)
+            report("Verificando checkpoint")
+            validate_transformer(path, get_model_spec(name).family.value)
+            return {name: path}, f"**Checkpoint externo selecionado** · {Path(path).name}. A pré-carga completa os componentes."
+    except InterruptedError:
+        return gr.skip(), "Download interrompido."
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from None
+    finally:
+        finish_job(session, event)
+
+
+def forecast(name, image, profile, layout, duration, checkpoint=None):
     try:
         resolve(name, bool(image))
         spec = get_model_spec(name)
         w, h, frames, _, fps = dimensions_for(name, profile, layout, None, duration)
         loaded = VIDEO_ENGINE.pipe is not None and VIDEO_ENGINE.model_key == name
+        variant = (checkpoint or {}).get(name, "")
+        loaded = loaded and VIDEO_ENGINE.variant == variant
         _, plan = choose_plan(spec, w, h, frames, loaded)
-        status = "Pesos locais" if loaded or cached_video_model(name) else inspect_repo(spec.repo_id, weights_root(), spec.exclude_download_prefixes)
+        status = "Pesos locais" if loaded or cached_video_model(name) else inspect_repo(
+            spec.repo_id, weights_root(), spec.exclude_download_prefixes, bool(variant))
         return f"**{w}×{h} · {frames} quadros · {frames/fps:.1f}s** · {status}  \n{plan}"
     except Exception as exc:
         return f"Verificação interrompida · {exc}"
 
 
 def preload(name: str, image: Optional[str], profile_key: str = "standard_5s",
-            automatic: bool = True, request: gr.Request = None, progress: gr.Progress = gr.Progress()):
+            automatic: bool = True, request: gr.Request = None, progress: gr.Progress = gr.Progress(), checkpoint=None):
     spec = get_model_spec(name)
     session = getattr(request, "session_hash", None)
     event = start_job(session)
@@ -91,7 +143,11 @@ def preload(name: str, image: Optional[str], profile_key: str = "standard_5s",
             for attempt in range(2):
                 report()
                 try:
-                    VIDEO_ENGINE.load_model(name, bool(image))
+                    path = (checkpoint or {}).get(name, "")
+                    if path:
+                        VIDEO_ENGINE.load_model(name, bool(image), path)
+                    else:
+                        VIDEO_ENGINE.load_model(name, bool(image))
                     report()
                     return f"**{spec.display_name}** pronto.", format_vram_markdown(name, profile_key)
                 except (MemoryError, torch.cuda.OutOfMemoryError):
@@ -346,7 +402,7 @@ def apply_structured_to_video(
 
 
 # ============================================================
-# BUILD VIDEO TAB V5.3
+# BUILD VIDEO TAB V5.4
 # ============================================================
 
 def build_video(shared, tabs, editor, send, edited, selected, batch, edit_gallery, video_tab):
@@ -373,6 +429,7 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                                 scale=5,
                                 min_width=200,
                             )
+                            download_btn = gr.Button("Baixar checkpoint", size="sm", scale=0, min_width=145)
                             warm = gr.Button(
                                 "Pré-carregar",
                                 size="sm",
@@ -382,6 +439,25 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                             )
                             free = gr.Button("🧹 Liberar", size="sm", scale=0, min_width=85)
                         support = gr.Markdown(initial_meta, elem_id="model-support")
+
+                    checkpoint = gr.State({})
+                    with gr.Row():
+                        transfer_msg = gr.Markdown("Baixar salva o modelo original em disco. Pré-carregar prepara o motor.", scale=4)
+                        stop_download = gr.Button("Cancelar download", size="sm", scale=1)
+                    transfer_timer = gr.Timer(1.5, active=False)
+                    for trigger, fn in ((download_btn.click, queue_video), (stop_download.click, stop_transfer),
+                                        (transfer_timer.tick, video_transfer_status), (model.change, video_transfer_status)):
+                        trigger(fn, model, [transfer_msg, transfer_timer], queue=False, show_progress="hidden")
+                    with gr.Accordion("Checkpoint de vídeo do Civitai · opcional", open=False):
+                        gr.Markdown("Use o transformer completo FP16/BF16 de Wan 2.2 5B ou MiniMax H3. O VAE isolado e as LoRAs têm funções diferentes.")
+                        custom_url = gr.Textbox(label="URL de download ou página com modelVersionId")
+                        custom_file = gr.File(label="Ou arquivo .safetensors", file_types=[".safetensors"], height=95)
+                        with gr.Row():
+                            import_btn = gr.Button("Baixar e selecionar")
+                            reset_btn = gr.Button("Usar original")
+                    custom_msg = gr.Markdown("")
+                    import_btn.click(import_transformer, [model, custom_url, custom_file], [checkpoint, custom_msg], **shared)
+                    gr.on([model.change, reset_btn.click], lambda: ({}, "", "", None), outputs=[checkpoint, custom_msg, custom_url, custom_file], queue=False)
 
                     # 2. LoRAs de Vídeo (Agrupadas + Editáveis)
                     with gr.Accordion("🧩 LoRAs de Vídeo · 0/3", open=False, elem_id="video-lora-panel") as vlora_panel:
@@ -530,7 +606,7 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                                 label="Prévia do Enquadramento", interactive=False, height=130
                             )
 
-                    # 5. Prompt Final Editável & Negativo (Foco V5.3!)
+                    # 5. Prompt Final Editável & Negativo (Foco V5.4!)
                     with gr.Accordion("Prompt final e negativo", open=False):
                         with gr.Row():
                             preview_final_btn = gr.Button("🔄 Montar Prévia (Câmera + LoRAs + Cena)", size="sm")
@@ -961,16 +1037,18 @@ def build_video(shared, tabs, editor, send, edited, selected, batch, edit_galler
                 neg,
                 face_fix_chk,
                 automatic,
+                checkpoint,
             ],
             [result, msg, meta, table, bundle],
+            show_progress_on=[result],
             **shared,
         )
         gr.on([model.input, img.change, profile.input, layout.input, duration.input], lambda: "", outputs=prediction, queue=False)
-        estimate.click(forecast, [model, img, profile, layout, duration], prediction, queue=False)
+        estimate.click(forecast, [model, img, profile, layout, duration, checkpoint], prediction, queue=False)
         cancel.click(interrupt, queue=False)
         warm.click(
             preload,
-            [model, img, profile, automatic],
+            [model, img, profile, automatic, checkpoint],
             [msg, support],
             **shared,
         ).then(

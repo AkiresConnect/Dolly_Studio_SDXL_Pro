@@ -199,8 +199,8 @@ def check_hub_access(repo, filename="model_index.json"):
     return "Acesso confirmado · " + repo
 
 
-def inspect_repo(repo, cache, exclude_prefixes=()):
-    folder = generic_repo_folder(repo, cache, subdir="video_hub")
+def inspect_repo(repo, cache, exclude_prefixes=(), parts=False):
+    folder = generic_repo_folder(repo, cache, subdir="video_hub_parts" if parts else "video_hub")
     with requests.Session() as session:
         return _prepare_generic_repo(repo, folder, session, exclude_prefixes, inspect_only=True)
 
@@ -213,7 +213,7 @@ def _prepare_generic_repo(repo, folder, session, exclude_prefixes=(), inspect_on
         report("Modelo em cache · componentes locais")
         return str(folder)
 
-    if inspect_only or repo == "MiniMaxAI/MiniMax-H3" or repo.startswith("Wan-AI/") or folder.parent.name == "image_hub":
+    if inspect_only or repo == "MiniMaxAI/MiniMax-H3" or repo.startswith("Wan-AI/") or folder.parent.name.startswith("image_hub"):
         check_hub_access(repo)
     headers = _hf_headers()
     report(f"Consultando arquivos · {repo}")
@@ -247,6 +247,8 @@ def _prepare_generic_repo(repo, folder, session, exclude_prefixes=(), inspect_on
         low = rfile.lower()
         if rfile.startswith(skip_Prefixes) or low.endswith(skip_exts) or rfile == ".gitattributes":
             continue
+        if folder.parent.name.endswith("_parts") and low.startswith("transformer/") and (low.endswith(".safetensors") or low.endswith(".safetensors.index.json")):
+            continue
         if not low.endswith(valid_exts):
             continue
         # O carregador local usa os nomes padrão, sem variant="fp16".
@@ -265,7 +267,7 @@ def _prepare_generic_repo(repo, folder, session, exclude_prefixes=(), inspect_on
 
     folder.mkdir(parents=True, exist_ok=True)
     if repo == "MiniMaxAI/MiniMax-H3":
-        required = ("text_encoder/", "transformer/", "vae/", "audio_vae/")
+        required = ("text_encoder/", "vae/", "audio_vae/") + (() if folder.parent.name.endswith("_parts") else ("transformer/",))
         if not all(any(n.startswith(part) and n.endswith(".safetensors") for n in manifest) for part in required):
             raise ValueError("O repositório não contém todos os componentes do MiniMax H3.")
     # Reaproveita arquivos da carga automática da 5.2 quando a revisão e o tamanho coincidem.

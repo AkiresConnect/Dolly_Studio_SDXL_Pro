@@ -1,4 +1,4 @@
-"""Pipelines de geração de imagem V5.3 (SDXL/Pony + FLUX, Krea 2, Qwen Image, Z-Image) — txt2img, edit, ip-adapter, multi-subject."""
+"""Pipelines de geração de imagem V5.4 (SDXL/Pony + FLUX, Krea 2, Qwen Image, Z-Image) — txt2img, edit, ip-adapter, multi-subject."""
 import inspect
 import math
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -11,6 +11,7 @@ import gradio as gr
 import torch
 from PIL import Image, ImageDraw, ImageFilter
 
+from studio_civitai import base_for
 from studio_core import (
     ANATOMY_NEGATIVE_BOOST, DISTILLED_ZERO_CFG_REPOS, RESOLUTIONS,
     start_job, finish_job, ENGINE, monitor, report,
@@ -131,6 +132,7 @@ def _prepare_model_and_lora(
         family=ckpt.get("family", "Pony"),
         arch=ckpt.get("arch", ""),
         pipeline_class_name=ckpt.get("pipeline_class", ""),
+        component_repo=ckpt.get("component_repo", ""),
     )
     if not keep_ip_adapter:
         ENGINE.ensure_ip_adapter(None)
@@ -299,9 +301,16 @@ def run_txt2img(ckpt_id, lora_id, lora_weight, quality_profile, res_key, num_ima
             eff_sampler = "flow_match_euler"
             eff_face_fix = False
             if quality_profile != "manual":
-                if ckpt["source"] in DISTILLED_ZERO_CFG_REPOS:
+                base = ckpt.get("component_repo") or ckpt["source"]
+                if base.startswith("http") or base.endswith(".safetensors"):
+                    base = base_for(ckpt["family"])
+                if base in DISTILLED_ZERO_CFG_REPOS:
                     eff_cfg = 0.0
-                    eff_steps = 4 if "schnell" in ckpt["source"].lower() else 8
+                    eff_steps = 4 if "schnell" in base.lower() else 8
+                elif base == "black-forest-labs/FLUX.2-klein-4B":
+                    eff_cfg, eff_steps = 1., 4
+                elif ckpt.get("family") == "Krea 2":
+                    eff_cfg, eff_steps = 4.5, 28
                 elif ckpt.get("family") == "FLUX":
                     eff_cfg = 3.5
                 else:
@@ -371,6 +380,11 @@ def run_txt2img(ckpt_id, lora_id, lora_weight, quality_profile, res_key, num_ima
                     has_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_p.values())
                     if has_var or "callback_on_step_end" in sig_p:
                         call_kw["callback_on_step_end"] = step_cb
+                    if "true_cfg_scale" in sig_p:
+                        call_kw["true_cfg_scale"] = eff_cfg
+                        call_kw.pop("guidance_scale", None)
+                        if eff_cfg > 1:
+                            call_kw.setdefault("negative_prompt", final_negative or "")
                     if "guidance_scale" not in sig_p and not has_var:
                         call_kw.pop("guidance_scale", None)
                 except Exception:

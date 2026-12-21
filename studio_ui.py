@@ -1,4 +1,4 @@
-"""Interface Gradio principal V5.3 — Otimizada: Criar Imagem, Gerador de Vídeo, Editar, Biblioteca Unificada (Pré-Download + Catálogo) e Abas Arquivadas leves."""
+"""Interface Gradio principal V5.4 — Otimizada: Criar Imagem, Gerador de Vídeo, Editar, Biblioteca Unificada (Pré-Download + Catálogo) e Abas Arquivadas leves."""
 from functools import partial
 from pathlib import Path
 import hashlib
@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import gradio as gr
 from PIL import Image
 
+from studio_civitai import IMAGE_BASES, base_for, version_words
 from studio_core import (
     ACCEL_CHOICES,
     LORA_CACHE_DIR, DRIVE_OUTPUT_DIR,
@@ -507,10 +508,17 @@ def _library_refresh_outputs(select_ckpt=None, select_lora=None, select_pos_pres
     return ckpt_upd, rem_ckpt_upd, lora_upd, rem_lora_upd, pos_upd, backup_upd, LIBRARY.summary_html()
 
 
-def handle_add_checkpoint(name, source, family, validate_now, cur_lora_id):
+def handle_add_checkpoint(name, source, family, validate_now, cur_lora_id, component_repo="", upload=None):
     try:
+        if upload:
+            if (source or "").strip():
+                raise ValueError("Informe o link ou o arquivo, uma origem por vez.")
+            from studio_civitai import store_upload
+            source = store_upload(upload)
+            validate_now = True
+            name = name or Path(upload).stem
         new_id, msg = LIBRARY.add_checkpoint(
-            name, source, family, validate_now, ENGINE.civitai_token, ENGINE.civitai_red_token
+            name, source, family, validate_now, ENGINE.civitai_token, ENGINE.civitai_red_token, component_repo
         )
         compat = LIBRARY.get_compatibility_markdown(new_id, cur_lora_id)
         return (*_library_refresh_outputs(select_ckpt=new_id), compat, "", "", msg)
@@ -741,12 +749,30 @@ def preload_ip_adapter(mode: str, ckpt_id: str, use_offload: bool, use_vae_fp16_
 
 
 # ============================================================
-# BUILD UI PRINCIPAL V5.3 (Compatível com Gradio 6.x)
+# BUILD UI PRINCIPAL V5.4 (Compatível com Gradio 6.x)
 # ============================================================
+
+def get_civitai_triggers(url, current):
+    try:
+        words, base = version_words(url, ENGINE.civitai_token, ENGINE.civitai_red_token)
+    except Exception:
+        gr.Warning("Não foi possível consultar essa versão. Confira o link do Civitai e a chave em Sistema.")
+        return gr.skip()
+    gr.Info(f"Base informada pelo Civitai: {base or 'não especificada'}. " +
+            ("Confira os gatilhos antes de salvar." if words else "Sem palavras de ativação publicadas."))
+    return ", ".join(dict.fromkeys(w.strip() for w in ((current or "") + "," + words).split(",") if w.strip()))
+
 
 def test_image_access(key):
     item = LIBRARY.get_checkpoint(key)
     source = item["source"]
+    if item.get("arch") == "dit" and (source.startswith("http") or source.endswith(".safetensors")):
+        base = base_for(item["family"], item.get("component_repo"))
+        if not cached_checkpoint(base, arch="dit"):
+            try:
+                return "Componentes auxiliares · " + check_hub_access(base) + ". Valide o arquivo separado na Biblioteca."
+            except ValueError as exc:
+                return str(exc)
     if cached_checkpoint(source, arch=item.get("arch", "")):
         return "Modelo disponível no disco."
     if source.startswith("http") or os.path.isabs(source):
@@ -781,10 +807,10 @@ def build_ui() -> gr.Blocks:
         else "Economizar VRAM (CPU Offload — opcional na L4/A100 24GB+)"
     )
 
-    with gr.Blocks(title="Dolly Studio 5.3", fill_width=True) as demo:
+    with gr.Blocks(title="Dolly Studio 5.4", fill_width=True) as demo:
         gr.HTML(
             f'<div class="dolly-head"><b>Dolly <span>Studio</span></b>'
-            f'<small>5.3 &nbsp; · &nbsp; {escape(ENGINE.gpu_name)}'
+            f'<small>5.4 &nbsp; · &nbsp; {escape(ENGINE.gpu_name)}'
             f'{" · %.0f GB" % ENGINE.vram_gb if ENGINE.vram_gb else ""}</small></div>'
         )
 
@@ -1022,7 +1048,7 @@ def build_ui() -> gr.Blocks:
             edit_gallery = gr.Gallery(label="Resultado", columns=1, height=520, render=False)
             edit_to_video = gr.Button("🎬 Animar Edição", render=False)
 
-            # ==================== ABA 2: VÍDEO (Destaque V5.3) ====================
+            # ==================== ABA 2: VÍDEO (Destaque V5.4) ====================
             with gr.Tab("Vídeo", id="video") as video_tab:
                 build_video(
                     GPU_QUEUE,
@@ -1148,7 +1174,7 @@ def build_ui() -> gr.Blocks:
                         edit_to_video.render()
                         edit_status = gr.Textbox(label="Log de Edição", lines=4, interactive=False)
 
-            # ==================== ABA 4: BIBLIOTECA UNIFICADA V5.3 ====================
+            # ==================== ABA 4: BIBLIOTECA UNIFICADA V5.4 ====================
             with gr.Tab("Biblioteca", id="library") as library_tab:
                 lib_status = gr.Textbox(
                     label="Status da Biblioteca",
@@ -1227,6 +1253,8 @@ def build_ui() -> gr.Blocks:
                                     value=True,
                                     label="Baixar e validar o link agora",
                                 )
+                                gr.Button("Importar gatilhos do Civitai", size="sm").click(
+                                    get_civitai_triggers, [vl_new_url, vl_new_triggers], vl_new_triggers, queue=False)
                                 vl_add_btn = gr.Button("💾 Salvar LoRA de Vídeo", variant="primary")
                                 vl_add_msg = gr.Markdown("")
 
@@ -1288,6 +1316,8 @@ def build_ui() -> gr.Blocks:
                                         label="Exibir nos downloads de",
                                     )
                                 vl_edit_triggers = gr.Textbox(label="Trigger Words (vírgula)", lines=2)
+                                gr.Button("Importar gatilhos do Civitai", size="sm").click(
+                                    get_civitai_triggers, [vl_edit_source, vl_edit_triggers], vl_edit_triggers, queue=False)
                                 vl_edit_notes = gr.Textbox(label="Notas / Observações", lines=1)
                                 with gr.Row():
                                     vl_save_edit_btn = gr.Button("💾 Salvar Alterações", variant="primary")
@@ -1299,8 +1329,8 @@ def build_ui() -> gr.Blocks:
                     with gr.Tab("Imagem"):
                         with gr.Row(equal_height=False):
                             with gr.Column(scale=1):
-                                with gr.Accordion("Cadastrar modelo de imagem", open=False):
-                                    gr.Markdown("SDXL, Pony ou DiT")
+                                with gr.Accordion("Checkpoint de imagem · Civitai ou arquivo", open=True):
+                                    gr.Markdown("Para DiT, escolha a base que fornece o VAE e o codificador de texto.")
                                     with gr.Row():
                                         new_ckpt_name = gr.Textbox(
                                             label="Apelido", placeholder="Ex.: Pony Realism / FLUX Custom"
@@ -1312,6 +1342,12 @@ def build_ui() -> gr.Blocks:
                                         label="URL Civitai/HF, Repo autor/modelo ou .safetensors",
                                         placeholder="https://civitai.com/api/download/models/... ou autor/repo",
                                     )
+                                    new_ckpt_file = gr.File(label="Ou envie o checkpoint", type="filepath", file_types=[".safetensors"], height=95)
+                                    component_base = gr.Dropdown(["Automático"], value="Automático", visible=False, label="Base de componentes para arquivo DiT")
+                                    def change_base(family):
+                                        repos = [r for r, data in IMAGE_BASES.items() if data[0] == family]
+                                        return gr.update(choices=repos or ["Automático"], value=base_for(family) or "Automático", visible=bool(repos))
+                                    new_ckpt_family.change(change_base, new_ckpt_family, component_base, queue=False)
                                     new_ckpt_validate = gr.Checkbox(value=False, label="Baixar e validar agora")
                                     add_ckpt_btn = gr.Button("Salvar Checkpoint", variant="primary")
     
@@ -1349,6 +1385,8 @@ def build_ui() -> gr.Blocks:
                                 new_lora_triggers = gr.Textbox(
                                     label="Trigger Words (opcional)", placeholder="Ex.: score_9, purple cape"
                                 )
+                                gr.Button("Importar gatilhos do Civitai", size="sm").click(
+                                    get_civitai_triggers, [new_lora_src, new_lora_triggers], new_lora_triggers, queue=False)
                                 add_lora_btn = gr.Button("Salvar LoRA", variant="primary")
 
                             with gr.Column(scale=1):
@@ -1379,6 +1417,8 @@ def build_ui() -> gr.Blocks:
                                 edit_triggers = gr.Textbox(
                                     label="Triggers (vírgula)", lines=2, elem_id="edit-tags"
                                 )
+                                gr.Button("Importar gatilhos do Civitai", size="sm").click(
+                                    get_civitai_triggers, [edit_source, edit_triggers], edit_triggers, queue=False)
                                 edit_weight = gr.Slider(0.1, 1.5, value=0.85, step=0.05, label="Peso padrão")
                                 with gr.Row():
                                     save_lora_changes = gr.Button("Salvar alterações", variant="primary")
@@ -1965,9 +2005,9 @@ def build_ui() -> gr.Blocks:
         add_ckpt_btn.click(
             **GPU_QUEUE,
             fn=handle_add_checkpoint,
-            inputs=[new_ckpt_name, new_ckpt_src, new_ckpt_family, new_ckpt_validate, lora_dd],
+            inputs=[new_ckpt_name, new_ckpt_src, new_ckpt_family, new_ckpt_validate, lora_dd, component_base, new_ckpt_file],
             outputs=lib_common_out + [compat_banner_md, new_ckpt_name, new_ckpt_src, lib_status],
-        ).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
+        ).then(lambda: None, outputs=new_ckpt_file, queue=False).then(fn=library_downloads[0], inputs=library_downloads[1], outputs=library_downloads[2], queue=False)
 
         def add_image_asset(*args):
             result = handle_add_lora(*args)
@@ -2168,7 +2208,7 @@ STUDIO_CSS = """
 
 
 def launch_app(share: Optional[bool] = None, inline: Optional[bool] = None):
-    """Inicializa e publica a interface Gradio 6.x do Dolly Studio 5.3 com fila serializada de GPU."""
+    """Inicializa e publica a interface Gradio 6.x do Dolly Studio 5.4 com fila serializada de GPU."""
     demo = build_ui()
     is_public = (os.getenv("DOLLY_PUBLIC", "1") == "1") if share is None else bool(share)
     is_inline = (not is_public) if inline is None else bool(inline)

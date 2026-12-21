@@ -1,4 +1,4 @@
-# studio_core.py — Core do Dolly Studio 5.3 (Imagem Multi-Arquitetura + Vídeo Unificado)
+# studio_core.py — Core do Dolly Studio 5.4 (Imagem Multi-Arquitetura + Vídeo Unificado)
 # Encoding: UTF-8
 from collections import deque
 import gc
@@ -39,6 +39,7 @@ from transformers import (
     CLIPVisionModelWithProjection,
 )
 
+from studio_civitai import IMAGE_BASES, base_for, direct_url, krea_adapter, components, validate_transformer
 from studio_download import (
     _hf_headers, check_hub_access,
     DOWNLOADS,
@@ -362,6 +363,7 @@ def video_weights_root() -> str:
 
 
 def normalize_download(url: str) -> str:
+    url = direct_url(url)
     return url.replace("/blob/", "/resolve/", 1) if urlparse(url).hostname == "huggingface.co" else url
 
 
@@ -503,6 +505,8 @@ def download_checkpoint(source: str, token: str = "", red_token: str = "", arch:
         path = download_with_curl(source, CACHE_DIR, token, red_token)
         report("Validando checkpoint")
         info = inspect_safetensors_file(path)
+        if use_dit:
+            validate_transformer(path, family)
         if not use_dit and info["kind"] != "unknown" and (not info["compatible_sdxl"] or not info["kind"].startswith("checkpoint")):
             raise ValueError("Arquivo incompatível com checkpoint SDXL. " + info["summary"])
         return f"{os.path.getsize(path) / 1e9:.2f} GB em disco"
@@ -651,6 +655,9 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
         with safe_open(file_path, framework="pt", device="cpu") as f:
             keys = list(f.keys())
             meta = f.metadata() or {}
+            context_sizes = {f.get_slice(k).get_shape()[-1] for k in keys
+                             if k.startswith(("lora_unet_", "unet.")) and
+                             k.endswith(("attn2_to_k.lora_down.weight", "attn2.to_k.lora_A.weight"))}
     except Exception as exc:
         info["kind"] = "corrupted"
         info["summary"] = f"Arquivo .safetensors inválido: {exc}"
@@ -663,8 +670,13 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
         or meta.get("modelspec.architecture")
         or ""
     )
+    if "krea2" in meta.get("ss_base_model_version", "").lower() or any(k.startswith(("lora_unet_txtfusion_", "diffusion_model.txtfusion.", "transformer.text_fusion.")) for k in keys):
+        info["base_model_hint"] = "krea2"
     info["trigger_words"] = _extract_top_tags_from_metadata(meta)
-    info["family"] = infer_sdxl_family(info["base_model_hint"], info["trigger_words"], os.path.basename(file_path))
+    hints = " ".join(str(meta.get(k, "")) for k in ("ss_base_model_version", "modelspec.architecture", "modelspec.base_model"))
+    info["family"] = infer_sdxl_family(info["base_model_hint"] + " " + hints, info["trigger_words"], os.path.basename(file_path))
+    if 2048 in context_sizes and info["family"] == "Não identificada":
+        info["family"] = "SDXL 1.0"
     info["video_family"] = infer_video_family(keys, meta)
     info["is_video_model"] = info["video_family"] != "Não identificada" and info["family"] not in DIT_IMAGE_FAMILIES
 
@@ -687,7 +699,7 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
         or "cap_embedder." in k
         for k in keys
     )
-    if is_flux_or_dit:
+    if is_flux_or_dit or info["family"] in DIT_IMAGE_FAMILIES:
         if is_lora and not info["is_video_model"]:
             if info["family"] not in DIT_IMAGE_FAMILIES:
                 info["family"] = "FLUX"
@@ -724,7 +736,7 @@ def inspect_safetensors_file(file_path: str) -> Dict[str, Any]:
             )
             for k in keys
         )
-        if any(tag in info["base_model_hint"].lower() for tag in ("sdxl", "xl", "illustrious", "noob", "pony")):
+        if 2048 in context_sizes or info["family"] in ("SDXL 1.0", "Pony", "Illustrious", "NoobAI") or any(tag in info["base_model_hint"].lower() for tag in ("sdxl", "xl", "illustrious", "noob", "pony")):
             is_sdxl_lora = True
 
         if is_lycoris:
@@ -833,7 +845,7 @@ class StudioEngine(BaseEngine):
         self.civitai_token: str = os.environ.get("CIVITAI_TOKEN", "").strip()
         self.civitai_red_token: str = os.environ.get("CIVITAI_RED_TOKEN", "").strip()
         ui_log(
-            f"StudioEngine 5.3: {self.gpu_name} ({self.vram_gb:.1f}GB) | {self.dtype} | Offload: {self.recommended_offload}"
+            f"StudioEngine 5.4: {self.gpu_name} ({self.vram_gb:.1f}GB) | {self.dtype} | Offload: {self.recommended_offload}"
         )
 
     def set_civitai_token(self, token: str) -> str:
@@ -1020,6 +1032,7 @@ class StudioEngine(BaseEngine):
         family: str = "Pony",
         arch: str = "",
         pipeline_class_name: str = "",
+        component_repo: str = "",
     ) -> Any:
         self.claim_gpu()
         use_dit = is_dit_image_model(model_id, family=family, arch=arch)
@@ -1030,6 +1043,7 @@ class StudioEngine(BaseEngine):
         if (
             self.pipe is not None
             and self.model_id == model_id
+            and getattr(self, "component_repo", "") == component_repo
             and self.model_arch == eff_arch
             and self.use_offload == eff_offload
             and self.use_vae_fp16_fix == eff_fp16_vae
@@ -1064,15 +1078,24 @@ class StudioEngine(BaseEngine):
             )
             pipe_cls = getattr(df, cls_name, None) or df.DiffusionPipeline
             local_folder = generic_repo_folder(model_id, weights_root(), subdir="image_hub")
-            if os.path.isdir(model_id):
+            if model_id.startswith("http") or model_id.endswith(".safetensors"):
+                base = base_for(family, component_repo)
+                _, pipeline, transformer_cls = IMAGE_BASES[base]
+                path = download_with_curl(model_id, CACHE_DIR, self.civitai_token, self.civitai_red_token) if model_id.startswith("http") else model_id
+                validate_transformer(path, family)
+                report(f"Componentes complementares · {base}")
+                folder = components(base, "image_hub")
+                report("Montando transformer do checkpoint")
+                transformer = getattr(df, transformer_cls).from_single_file(
+                    path, config=folder, subfolder="transformer", torch_dtype=self.dtype, local_files_only=True)
+                pipe = getattr(df, pipeline).from_pretrained(folder, transformer=transformer, dtype=self.dtype, local_files_only=True)
+            elif os.path.isdir(model_id):
                 pipe = pipe_cls.from_pretrained(model_id, torch_dtype=self.dtype, local_files_only=True)
             elif repo_ready(local_folder):
                 pipe = pipe_cls.from_pretrained(str(local_folder), torch_dtype=self.dtype, local_files_only=True)
             else:
                 hub_cache = str(Path(weights_root()) / "image_hub")
                 os.makedirs(hub_cache, exist_ok=True)
-                if model_id.startswith("http") or model_id.endswith(".safetensors"):
-                    raise ValueError("Use o repositório Diffusers completo para este modelo DiT. Cadastre adaptadores na seção LoRA.")
                 folder = prepare_generic_repo(model_id, weights_root(), subdir="image_hub")
                 report("Carregando componentes de imagem")
                 pipe = pipe_cls.from_pretrained(folder, dtype=self.dtype, local_files_only=True)
@@ -1139,6 +1162,7 @@ class StudioEngine(BaseEngine):
         self.pipe = pipe
         self.scheduler_base = dict(pipe.scheduler.config) if getattr(pipe, "scheduler", None) is not None else {}
         self.model_id = model_id
+        self.component_repo = component_repo
         self.model_arch = eff_arch
         self.model_family = family or ("FLUX" if use_dit else "Pony")
         self.use_offload = eff_offload
@@ -1239,7 +1263,9 @@ class StudioEngine(BaseEngine):
                             if info["kind"] in ("lora_sdxl", "lora_sd15", "lora_video"):
                                 raise ValueError(f"{name} é incompatível com arquitetura {self.model_family} ({info['summary']}).")
                     report(f"Aplicando LoRA · {name}")
-                    self.pipe.load_lora_weights(path, adapter_name=key)
+                    adapter = krea_adapter(path) if self.model_family == "Krea 2" else path
+                    self.pipe.load_lora_weights(adapter, adapter_name=key)
+                    del adapter
                     counts = self._count_active_peft_layers(key)
                     active_list = self.pipe.get_active_adapters() if hasattr(self.pipe, "get_active_adapters") else []
                     if not counts["total"] and key not in active_list:
@@ -1250,6 +1276,18 @@ class StudioEngine(BaseEngine):
                 self.pipe.set_adapters(names, adapter_weights=list(weights))
                 if hasattr(self.pipe, "enable_lora"):
                     self.pipe.enable_lora()
+                if hasattr(self.pipe, "get_active_adapters"):
+                    active = set(self.pipe.get_active_adapters())
+                    # Diffusers pode reportar só a primeira camada de um dos encoders.
+                    for component in ("unet", "transformer", "text_encoder", "text_encoder_2"):
+                        model = getattr(self.pipe, component, None)
+                        if model is not None:
+                            for layer in model.modules():
+                                if hasattr(layer, "lora_A") and not getattr(layer, "disable_adapters", False):
+                                    active.update(set(getattr(layer, "active_adapters", ())) & set(layer.lora_A))
+                    missing = set(names) - active
+                    if missing:
+                        raise ValueError(f"Adaptadores inativos após aplicar pesos: {sorted(missing)}")
         except Exception:
             self.active_lora_signature = None
             self.active_adapters_desc = "Nenhum"

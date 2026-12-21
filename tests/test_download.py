@@ -91,6 +91,17 @@ class Downloads(unittest.TestCase):
             self.assertEqual(call.call_count, 18)
             get.assert_called_once()
 
+    def test_check_before_weights(self):
+        from unittest.mock import patch
+        from studio_download import inspect_repo, prepare_generic_repo
+        with patch("studio_download.check_hub_access"), patch("studio_download.fetch") as fetch_mock, patch("studio_download.requests.Session.get") as get:
+            get.return_value.json.return_value = dict(sha="rev", siblings=[
+                dict(rfilename="transformer/model.safetensors", size=2**60)])
+            self.assertIn("insuficiente", inspect_repo("Wan-AI/mock", self.file.parent))
+            with self.assertRaisesRegex(ValueError, "Disco insuficiente"):
+                prepare_generic_repo("Wan-AI/mock", self.file.parent, "video_hub")
+            fetch_mock.assert_not_called()
+
     def test_resume(self):
         self.part.write_bytes(payload[:1337])
         events = []

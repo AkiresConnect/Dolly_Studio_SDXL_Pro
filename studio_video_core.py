@@ -1,4 +1,4 @@
-"""Motores de vídeo otimizados V5.3 — Foco em Wan 2.2 e MiniMax H3 (ModularPipeline), pré-carga rápida, pré-download e LoRAs."""
+"""Motores de vídeo otimizados V5.4 — Foco em Wan 2.2 e MiniMax H3 (ModularPipeline), pré-carga rápida, pré-download e LoRAs."""
 import gc
 import inspect
 import json
@@ -13,6 +13,7 @@ import gradio as gr
 import torch
 
 from studio_core import BaseEngine, ENGINE, PERSIST_WEIGHTS, ui_log, weights_root
+from studio_civitai import components, minimax_adapter, validate_transformer
 from studio_guard import check_memory, place_minimax, memory, choose_plan
 from studio_download import report, DOWNLOADS, generic_repo_folder, prepare_generic_repo, repo_ready
 from studio_video_models import (
@@ -30,7 +31,7 @@ from studio_video_models import (
 
 diffusers_logging.set_verbosity_error()
 
-# Constantes principais da V5.3
+# Constantes principais da V5.4
 WAN = "wan22_ti2v_5b"
 MINIMAX = "minimax_h3"
 LTX = "ltx_video_2"
@@ -58,7 +59,7 @@ def resolve(name: str, image: bool) -> Tuple[str, str]:
     key = resolve_model_key(name)
     spec = get_model_spec(key)
     if not spec:
-        raise gr.Error(f"Modelo '{name}' não encontrado no registry V5.3.")
+        raise gr.Error(f"Modelo '{name}' não encontrado no registry V5.4.")
     mode = "Imagem" if image else "Texto"
     entry = MODELS.get(key, {})
     if mode not in entry:
@@ -202,7 +203,7 @@ def _get_cached_model(cache_key: Tuple[str, bool]) -> Optional[Any]:
 
 
 # ============================================================
-# VIDEO ENGINE PRINCIPAL (V5.3)
+# VIDEO ENGINE PRINCIPAL (V5.4)
 # ============================================================
 
 class VideoEngine(BaseEngine):
@@ -212,6 +213,7 @@ class VideoEngine(BaseEngine):
         super().__init__()
         self.pipe = None
         self.components_manager = None
+        self.variant = ""
         self.model_key: Optional[str] = None
         self.model_mode: Optional[bool] = None
         self.model_spec: Optional[VideoModelSpec] = None
@@ -226,7 +228,7 @@ class VideoEngine(BaseEngine):
         self.force_fp16_vae = FORCE_FP16_VAE
 
         ui_log(
-            f"VideoEngine 5.3 inicializado: {self.gpu_name} ({self.vram_gb:.1f}GB) | "
+            f"VideoEngine 5.4 inicializado: {self.gpu_name} ({self.vram_gb:.1f}GB) | "
             f"Compile: {self.use_torch_compile} | 8-bit: {self.use_8bit} | FlashAttn2: {self.use_flash_attn2}"
         )
 
@@ -273,7 +275,7 @@ class VideoEngine(BaseEngine):
 
     def unload_all(self) -> str:
         if self.pipe is not None:
-            if _MAX_CPU_CACHED_MODELS > 0 and self.model_key is not None and self.vram_gb >= 16 and not (self.model_spec and self.model_spec.is_modular):
+            if not self.variant and _MAX_CPU_CACHED_MODELS > 0 and self.model_key is not None and self.vram_gb >= 16 and not (self.model_spec and self.model_spec.is_modular):
                 try:
                     self.pipe.to("cpu")
                     _manage_cpu_cache((self.model_key, bool(self.model_mode)), self.pipe)
@@ -285,6 +287,7 @@ class VideoEngine(BaseEngine):
             del self.components_manager
             self.components_manager = None
 
+        self.variant = ""
         self.model_key = None
         self.model_mode = None
         self.model_spec = None
@@ -304,7 +307,7 @@ class VideoEngine(BaseEngine):
     def _should_quantize(self, spec: VideoModelSpec) -> bool:
         return bool(self.use_8bit) and self.vram_gb < spec.vram_gb_recommended
 
-    def _load_modular_minimax(self, df: Any, spec: VideoModelSpec, source_or_local: str, local_only: bool, cache_dir: Optional[str]):
+    def _load_modular_minimax(self, df: Any, spec: VideoModelSpec, source_or_local: str, local_only: bool, cache_dir: Optional[str], variant=""):
         report("MiniMax H3 · lendo configuração")
         pipe = df.ModularPipeline.from_pretrained(source_or_local, local_files_only=local_only)
         dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else self.dtype
@@ -313,7 +316,11 @@ class VideoEngine(BaseEngine):
         required = {item.name for item in workflow.expected_components if item.default_creation_method == "from_pretrained"}
         for name in sorted(required, key=lambda key: key in ("text_encoder", "transformer")):
             report("MiniMax H3 · " + name)
-            if getattr(pipe, name, None) is None:
+            if name == "transformer" and variant:
+                tr = df.MiniMaxH3Transformer3DModel.from_single_file(
+                    variant, config=source_or_local, subfolder="transformer", local_files_only=True, torch_dtype=dtype)
+                pipe.update_components(transformer=tr)
+            elif getattr(pipe, name, None) is None:
                 pipe.load_components(names=[name], dtype=dtype, local_files_only=local_only)
             if getattr(pipe, name, None) is None:
                 raise ValueError(f"Componente MiniMax ausente ou incompatível: {name}.")
@@ -324,7 +331,7 @@ class VideoEngine(BaseEngine):
         report()
         return pipe
 
-    def load_model(self, name: str, image_mode: bool = False) -> Any:
+    def load_model(self, name: str, image_mode: bool = False, variant: str = "") -> Any:
         key = resolve_model_key(name)
         pipeline_class_name, _ = resolve(key, bool(image_mode))
         spec = get_model_spec(key)
@@ -336,7 +343,7 @@ class VideoEngine(BaseEngine):
             )
 
         # Se já está pré-carregado (MiniMax H3 modular serve ambos T2V e I2V sem recarga!)
-        if self.pipe is not None and self.model_key == key:
+        if self.pipe is not None and self.model_key == key and self.variant == variant:
             if spec.is_modular or self.model_mode == bool(image_mode):
                 self.model_mode = bool(image_mode)
                 return self.pipe
@@ -363,7 +370,7 @@ class VideoEngine(BaseEngine):
             )
 
         cache_key = (key, bool(image_mode))
-        cached = _get_cached_model(cache_key)
+        cached = None if variant else _get_cached_model(cache_key)
         if cached is not None:
             self.claim_gpu()
             self.pipe = cached
@@ -393,6 +400,12 @@ class VideoEngine(BaseEngine):
                 raise gr.Error(f"Atualize Diffusers. Pipeline ausente: {pipeline_class_name}.")
             try:
                 check_memory(spec)
+                if variant:
+                    if key not in (WAN, MINIMAX):
+                        raise ValueError("Selecione Wan 2.2 5B ou MiniMax H3 para usar um transformer externo.")
+                    validate_transformer(variant, spec.family.value)
+                    local_dir = Path(components(spec.repo_id, "video_hub", spec.exclude_download_prefixes))
+                    has_local = True
                 if not has_local:
                     download_video_model(key)
                     has_local = repo_ready(local_dir)
@@ -414,7 +427,7 @@ class VideoEngine(BaseEngine):
 
             pipe = None
             if spec.is_modular:
-                pipe = self._load_modular_minimax(df, spec, source_path, has_local, cache_dir)
+                pipe = self._load_modular_minimax(df, spec, source_path, has_local, cache_dir, variant)
 
             if pipe is None:
                 pipeline_class = getattr(df, pipeline_class_name, None)
@@ -434,6 +447,9 @@ class VideoEngine(BaseEngine):
                     os.makedirs(cache_dir, exist_ok=True)
                     load_kwargs["cache_dir"] = cache_dir
 
+                if variant:
+                    load_kwargs["transformer"] = df.WanTransformer3DModel.from_single_file(
+                        variant, config=source_path, subfolder="transformer", local_files_only=True, torch_dtype=dtype)
                 if spec.vae_class and hasattr(df, spec.vae_class):
                     vae_class = getattr(df, spec.vae_class)
                     vae_dt = torch.float32 if self.dtype == torch.float32 else getattr(torch, spec.vae_dtype, dtype)
@@ -496,6 +512,7 @@ class VideoEngine(BaseEngine):
 
             report()
             self.pipe = pipe
+            self.variant = variant
             self.model_key = key
             self.model_mode = bool(image_mode)
             self.model_spec = spec
@@ -531,7 +548,8 @@ class VideoEngine(BaseEngine):
 
         try:
             transformer = getattr(self.pipe, "transformer", None)
-            has_pipe_lora = hasattr(self.pipe, "load_lora_weights")
+            modular = self.model_key == MINIMAX
+            has_pipe_lora = not modular and hasattr(self.pipe, "load_lora_weights")
 
             if self.adapters:
                 if has_pipe_lora and hasattr(self.pipe, "unload_lora_weights"):
@@ -547,7 +565,9 @@ class VideoEngine(BaseEngine):
             weights = []
             for i, (path, weight, _name) in enumerate(target):
                 adapter_name = f"lora_{i}"
-                if has_pipe_lora:
+                if modular:
+                    minimax_adapter(self.pipe, path, adapter_name)
+                elif has_pipe_lora:
                     self.pipe.load_lora_weights(
                         str(Path(path).parent),
                         weight_name=Path(path).name,
@@ -563,6 +583,8 @@ class VideoEngine(BaseEngine):
                     )
                 else:
                     raise ValueError("Pipeline ativo não expõe suporte a adaptadores LoRA.")
+                if transformer is not None and adapter_name not in getattr(transformer, "peft_config", {}):
+                    raise ValueError(f"{_name} não ativou o transformer selecionado.")
                 names.append(adapter_name)
                 weights.append(weight)
 

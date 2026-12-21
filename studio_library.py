@@ -1,4 +1,4 @@
-"""Biblioteca persistente unificada V5.3 — Modelos & LoRAs (Imagem + Vídeo + Ambos), Grupos, Presets, Recipes e Backup."""
+"""Biblioteca persistente unificada V5.4 — Modelos & LoRAs (Imagem + Vídeo + Ambos), Grupos, Presets, Recipes e Backup."""
 import copy
 from html import escape
 import os
@@ -8,6 +8,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
+from studio_civitai import base_for, direct_url, validate_transformer
 from studio_core import (
     CACHE_DIR,
     DEFAULT_OUTPUT_DIR,
@@ -215,7 +216,7 @@ def evaluate_compatibility(ckpt_family: str, lora_family: str, lora_name: str = 
 
 
 class StudioLibrary:
-    """Biblioteca persistente V5.3: Modelos & LoRAs (Imagem + Vídeo + Ambos), Grupos, Presets, Recipes, Backup ZIP."""
+    """Biblioteca persistente V5.4: Modelos & LoRAs (Imagem + Vídeo + Ambos), Grupos, Presets, Recipes, Backup ZIP."""
 
     def __init__(self, storage_path: str = LOCAL_LIBRARY_FILE, backup_zip_path: str = LOCAL_BACKUP_ZIP):
         self.storage_path = storage_path
@@ -229,7 +230,7 @@ class StudioLibrary:
 
     def _default_data(self) -> Dict[str, Any]:
         return {
-            "version": 5.3,
+            "version": 5.4,
             "format": FORMAT,
             "recipes": {},
             "checkpoints": [dict(c) for c in BUILTIN_CHECKPOINTS],
@@ -326,6 +327,7 @@ class StudioLibrary:
                 "family": fam if fam in CHECKPOINT_FAMILIES else "SDXL 1.0",
                 "arch": arch,
                 "pipeline_class": str(c.get("pipeline_class") or ""),
+                "component_repo": str(c.get("component_repo") or ""),
                 "notes": str(c.get("notes") or ""),
                 "builtin": False,
             }
@@ -366,7 +368,7 @@ class StudioLibrary:
 
     def payload(self) -> Dict[str, Any]:
         return dict(
-            version=5.3,
+            version=5.4,
             format=FORMAT,
             checkpoints=self.checkpoints,
             loras=self.loras,
@@ -442,7 +444,8 @@ class StudioLibrary:
                 elif family_filter not in ("SDXL / Pony", "Modernos (DiT)") and fam != family_filter:
                     continue
             short = c["name"].split(" (")[0] if c.get("builtin") else c["name"]
-            result.append((f"{short} [{fam}]", c["id"]))
+            origin = "Civitai · " if "civitai." in c["source"] else ""
+            result.append((f"{origin}{short} [{fam}]", c["id"]))
         return result
 
     def get_removable_checkpoint_choices(self) -> List[Tuple[str, str]]:
@@ -702,14 +705,16 @@ class StudioLibrary:
         validate_now: bool = False,
         civitai_token: str = "",
         civitai_red_token: str = "",
+        component_repo: str = "",
     ) -> Tuple[str, str]:
-        src = (source or "").strip()
+        src = direct_url((source or "").strip())
         if not src:
             raise ValueError("Informe link, repo Hugging Face ou caminho do Modelo/Checkpoint.")
         label = (name or "").strip() or os.path.basename(src.split("?")[0]) or "Modelo Custom"
         eff_family = family if family in CHECKPOINT_FAMILIES else "Pony"
         arch = "dit" if is_dit_image_model(src, family=eff_family) else "sdxl"
-        notes = ""
+        companion = base_for(eff_family, component_repo) if arch == "dit" and (src.startswith("http") or src.endswith(".safetensors")) else ""
+        notes = f"Componentes de {companion}" if companion else ""
         if validate_now and (src.startswith("http") or src.endswith(".safetensors")):
             local_path = (
                 download_with_curl(src, CACHE_DIR, civitai_token=civitai_token, civitai_red_token=civitai_red_token)
@@ -719,6 +724,8 @@ class StudioLibrary:
             info = inspect_safetensors_file(local_path)
             if info["kind"] in ("lora_sdxl", "lora_sd15", "lora_lycoris", "lora_dit_image", "lora_video"):
                 raise ValueError(f"Arquivo é LoRA ({info['size_mb']} MB). Cadastre na seção LoRAs.")
+            if companion:
+                validate_transformer(local_path, eff_family)
             if arch == "sdxl" and not info["compatible_sdxl"] and info["kind"] != "unknown":
                 raise ValueError(info["summary"])
             notes = info["summary"]
@@ -731,6 +738,7 @@ class StudioLibrary:
                 "name": label,
                 "source": src,
                 "family": eff_family,
+                "component_repo": companion,
                 "arch": arch,
                 "notes": notes,
                 "builtin": False,
@@ -758,7 +766,7 @@ class StudioLibrary:
         group: str = "Geral",
         scope: str = "image",
     ) -> Tuple[str, str]:
-        src = (source or "").strip()
+        src = direct_url((source or "").strip())
         if not src:
             raise ValueError("Informe link ou caminho do LoRA.")
         label = (name or "").strip() or os.path.basename(src.split("?")[0]) or "LoRA Custom"

@@ -32,6 +32,12 @@ import studio_video_pipelines as v
 from studio_video_ui import edited_image, extract_frame
 
 
+def tearDownModule():
+    import logging
+    logging.shutdown()
+    root.cleanup()
+
+
 class Integration(unittest.TestCase):
     def test_removed_models_and_defaults(self):
         # Garante que CogVideo, Wan 2.1 e LTX 0.9.5 foram removidos do registry de vídeo
@@ -52,6 +58,140 @@ class Integration(unittest.TestCase):
         for old_ckpt in ("juggernaut_v9", "realvis_v4", "animagine_31"):
             self.assertNotIn(old_ckpt, ckpt_ids)
 
+    def test_migrate_image_adapter(self):
+        fresh = StudioLibrary(str(Path(root.name) / "migration.json"), str(Path(root.name) / "migration.zip"))
+        data = fresh.payload()
+        data["video_loras"] = {"portrait": dict(model="Krea", sha="f" * 64, mode="Imagem", type="video")}
+        fresh._apply_loaded_data(data)
+        self.assertNotIn("portrait", fresh.video_loras)
+        self.assertEqual(fresh.loras[-1]["family"], "Krea 2")
+
+    def test_catalog_filters(self):
+        from studio_video_ui import filters
+        name = VIDEO_MODELS[WAN].display_name
+        row = dict(model="Wan 2.2", model_target=name, group="Zoom", mode="Ambos",
+                   source="https://huggingface.co/test/test/resolve/main/test.safetensors", type="both")
+        with patch.dict(lib.LIBRARY.video_loras, {"zoom": row}, clear=True):
+            self.assertEqual(studio_ui.library_video_fields("zoom")[3]["value"], name)
+            self.assertEqual(filters(WAN, None, "standard_5s", "Geral", "zoom", None, None)[3]["value"], "zoom")
+            self.assertEqual(filters(MINIMAX, None, "standard_5s", "Todos", "zoom", None, None)[3]["value"], "none")
+            self.assertEqual(studio_ui._collect_transfer_catalog("both")[0]["name"], "zoom")
+            self.assertFalse(lib.choices("wan22_i2v_14b"))
+
+    def test_recovery(self):
+        calls = []
+        def render(*args, **kw):
+            calls.append((args[4], args[6], kw["reduced"]))
+            if len(calls) == 1:
+                raise torch.cuda.OutOfMemoryError("test")
+            yield "video", "ok", None, None, None
+        with patch.object(v, "render", render), patch.object(v, "choose_plan", return_value=(False, "test")):
+            out = list(v.run(WAN, None, None, "pose", "hd_5s", "Horizontal", 42, 5, "", "", "free",
+                             0, "single", "", 5, progress=lambda *a, **k: None))
+        self.assertEqual(calls, [("hd_5s", 42, False), ("preview_1s", 42, True)])
+        self.assertEqual(out[0][1], "ok")
+        VIDEO_ENGINE.economical = False
+
+    def test_wan_variant(self):
+        f = Path(root.name) / "wan5.safetensors"
+        save_file({"diffusion_model.blocks.0.self_attn.q.lora_down.weight": torch.zeros(4, 3072)}, str(f))
+        lib.validate_wan_width(f, WAN)
+        with self.assertRaisesRegex(Exception, "5B"):
+            lib.validate_wan_width(f, "wan22_t2v_14b")
+
+    def test_memory_and_cancel_hooks(self):
+        import threading
+        from studio_guard import choose_plan, watch_forward
+        self.assertTrue(choose_plan(VIDEO_MODELS[MINIMAX], 1344, 768, 243, stats=(8, 80, 18))[0])
+        event = threading.Event()
+        mod = torch.nn.Linear(2, 2)
+        with watch_forward(SimpleNamespace(transformer=mod), event):
+            event.set()
+            with self.assertRaises(InterruptedError):
+                mod(torch.zeros(2))
+        self.assertEqual(mod(torch.zeros(2)).shape[0], 2)
+
+    def test_hf_auth(self):
+        from studio_download import check_hub_access
+        with patch.dict(os.environ, {"HF_TOKEN":"local_dummy"}), patch("studio_download.requests.get") as get:
+            response = get.return_value.__enter__.return_value
+            response.status_code = 401
+            with self.assertRaisesRegex(ValueError, "401") as exc:
+                check_hub_access("krea/Krea-2-Turbo")
+            self.assertNotIn("local_dummy", str(exc.exception))
+            self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer local_dummy")
+            response.status_code = 200
+            self.assertIn("confirmado", check_hub_access("krea/Krea-2-Turbo"))
+
+    def test_preload_stop(self):
+        from studio_video_ui import preload
+        from studio_download import report
+        request = SimpleNamespace(session_hash="preload")
+        def cancel(*args):
+            self.assertTrue(v.stop_job("preload"))
+            report()
+        with patch.object(VIDEO_ENGINE, "load_model", cancel):
+            result = preload(WAN, None, request=request, progress=lambda *a, **kw: None)
+        self.assertIn("interrompida", result[0])
+        self.assertFalse(v.stop_job("preload"))
+
+    def test_minimax_lora_offload(self):
+        from diffusers import MiniMaxH3Transformer3DModel, MiniMaxH3ModularPipeline
+        from accelerate import cpu_offload
+        tr = MiniMaxH3Transformer3DModel(num_attention_heads=2, attention_head_dim=16, hidden_size=32,
+              num_layers=1, num_refiner_layers=1, ffn_dim=64, text_dim=32, freq_dim=16,
+              time_embed_hidden_dim=32, time_embed_dim=16)
+        pipe = MiniMaxH3ModularPipeline()
+        encoder = torch.nn.Linear(4, 4)
+        cpu_offload(encoder, execution_device=torch.device("cpu"))
+        pipe.update_components(transformer=tr, text_encoder=encoder)
+        hook = encoder._hf_hook
+        path = Path(root.name) / "tiny_h3.safetensors"
+        save_file({"transformer.audio_proj_in.lora_A.weight": torch.ones(2, 32),
+                   "transformer.audio_proj_in.lora_B.weight": torch.ones(32, 2)}, str(path))
+        with patch.object(VIDEO_ENGINE, "model_key", MINIMAX), patch.object(VIDEO_ENGINE, "pipe", pipe):
+            x = torch.ones(1, 32)
+            baseline = tr.audio_proj_in(x)
+            VIDEO_ENGINE.apply_multiple_loras([(str(path), .5, "tiny")])
+            self.assertIs(encoder._hf_hook, hook)
+            self.assertFalse(torch.allclose(tr.audio_proj_in(x), baseline))
+            VIDEO_ENGINE.apply_multiple_loras([])
+            self.assertTrue(torch.allclose(tr.audio_proj_in(x), baseline))
+
+    def test_krea_conversion(self):
+        from studio_civitai import krea_adapter, direct_url
+        self.assertEqual(direct_url("https://civitai.com/models/5/test?modelVersionId=234&fileId=42"),
+                         "https://civitai.com/api/download/models/234?fileId=42")
+        path = Path(root.name) / "kohya.safetensors"
+        prefix = "lora_unet_blocks_0_attn_wq"
+        save_file({prefix+".lora_down.weight": torch.ones(2, 4),
+                   prefix+".lora_up.weight": torch.ones(4, 2), prefix+".alpha": torch.tensor(1.)}, str(path))
+        weights = diffusers.Krea2Pipeline.lora_state_dict(krea_adapter(path))
+        self.assertEqual(float(weights["transformer.transformer_blocks.0.attn.to_q.lora_B.weight"][0, 0]), .5)
+
+    def test_civitai_checkpoint_and_lora(self):
+        from studio_civitai import validate_transformer, version_words
+        from studio_core import inspect_safetensors_file
+        from diffusers import Krea2Transformer2DModel
+        with patch("requests.get") as get:
+            get.return_value.json.return_value = {"baseModel":"Krea 2","trainedWords":["test", "test", "style"]}
+            self.assertEqual(version_words("https://civitai.com/api/download/models/100?fileId=12"), ("test, style", "Krea 2"))
+        folder = Path(root.name) / "krea"
+        model = Krea2Transformer2DModel(num_layers=1, attention_head_dim=16, num_attention_heads=2,
+            num_key_value_heads=1, intermediate_size=64, text_hidden_dim=32, text_num_attention_heads=2,
+            text_num_key_value_heads=1, text_intermediate_size=64, axes_dims_rope=(4,6,6))
+        model.save_pretrained(folder / "transformer")
+        weights = next((folder / "transformer").glob("*.safetensors"))
+        validate_transformer(weights, "Krea 2")
+        other = Krea2Transformer2DModel.from_single_file(str(weights), config=str(folder),
+                                                         subfolder="transformer", local_files_only=True)
+        self.assertTrue(torch.equal(next(model.parameters()), next(other.parameters())))
+        f = folder / "test.safetensors"
+        save_file({"unet.down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.lora_A.weight":torch.zeros(2,2048)},str(f))
+        self.assertEqual(inspect_safetensors_file(str(f))["kind"], "lora_sdxl")
+        with self.assertRaises(ValueError):
+            validate_transformer(f, "Krea 2")
+
     def test_ownership(self):
         ENGINE.pipe = object()
         VIDEO_ENGINE.claim_gpu()
@@ -65,7 +205,7 @@ class Integration(unittest.TestCase):
         funcs = {a.fn: a for a in demo.fns.values() if a.fn}
         for f in [studio_ui.run_txt2img, v.run]:
             self.assertEqual(funcs[f].concurrency_id, "studio_engine")
-        self.assertEqual(len(funcs[v.restore].outputs), 17)
+        self.assertEqual(len(funcs[v.restore].outputs), 20)
 
     def test_formats(self):
         self.assertRaises(Exception, resolve, "wan22_t2v_14b", True)
@@ -121,6 +261,15 @@ class Integration(unittest.TestCase):
         self.assertIn("teste_editado", fresh.video_loras)
         self.assertEqual(fresh.video_loras["teste_editado"]["group"], "Estilo Visual")
 
+    def test_minimax_stereo(self):
+        import av
+        info = {"fps": 24}
+        path, _, _ = v.record([Image.new("RGB", (64, 64))] * 12, info, torch.zeros(1, 2, 24000), 48000)
+        with av.open(path) as container:
+            self.assertEqual(container.streams.audio[0].codec_context.channels, 2)
+            self.assertEqual(len(container.streams.video), 1)
+        self.assertTrue(info["audio_sincronizado"])
+
     def test_tools(self):
         import imageio.v2 as io
         import numpy as np
@@ -169,8 +318,9 @@ class Integration(unittest.TestCase):
                     lambda *a, **k: None,
                 )
             )
-            self.assertEqual(len(comparisons), 2)
-            self.assertIn("2/2", comparisons[-1][0])
+            self.assertEqual(len(comparisons), 3)
+            self.assertIn("2/2", comparisons[1][0])
+            self.assertIn("concluído", comparisons[2][0])
             for model in (WAN, MINIMAX, LTX):
                 for mode in MODELS[model]:
                     with self.subTest(model=model, mode=mode):
@@ -213,7 +363,7 @@ class Integration(unittest.TestCase):
                         )
                         video, _, meta, _table, bundle = outputs[-1]
                         self.assertIn("edited final prompt override", v.history[-1]["prompt"])
-                        self.assertEqual(len(v.restore(meta)), 17)
+                        self.assertEqual(v.restore(meta)[-3:], ["none", True, v.history[-1]["prompt"]])
                         with zipfile.ZipFile(bundle) as z:
                             self.assertIsNone(z.testzip())
                         self.assertEqual(extract_frame(video, 100)[0].height, 64)

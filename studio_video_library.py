@@ -1,4 +1,4 @@
-"""Biblioteca de LoRAs de vídeo V5.3 — agrupamento, família/modelo alvo, edição completa, pré-download e URL/Arquivo."""
+"""Biblioteca de LoRAs de vídeo V5.4 — agrupamento, família/modelo alvo, edição completa, pré-download e URL/Arquivo."""
 import hashlib
 import os
 from pathlib import Path
@@ -155,15 +155,15 @@ def _detect_video_lora_family(keys: List[str], metadata: Dict[str, Any]) -> Opti
         or metadata.get("modelspec.base_model", "")
         or metadata.get("ss_base_model_version", "")
     ).lower()
-    combined = f"{joined} {base_model}"
+    combined = f"{joined} {base_model} {metadata.get('ss_base_model_version', '')}".lower()
 
-    if any(k in combined for k in ("minimax", "minimax-h3", "h3_video", "audio_proj_in")):
+    if any(k in combined for k in ("minimax", "minimax-h3", "h3_video", "audio_proj_in", "token_refiner.", "audio_proj_out", "minimax_h3")):
         return VideoModelFamily.MINIMAX.value
     if "ltx" in combined or "cap_embedder" in joined:
         return VideoModelFamily.LTX.value
     if "hunyuan" in combined or ("double_stream_blocks" in joined and "single_stream_blocks" in joined):
         return VideoModelFamily.HUNYUAN.value
-    if any(k in joined for k in ("transformer_blocks", "patch_embed", "time_embed", "blocks.")) or "wan" in combined:
+    if any(k in joined for k in ("self_attn.q.", "cross_attn.k.", "attn2.to_k.", "lora_unet_blocks_0_self_attn")) or "wan" in combined:
         return VideoModelFamily.WAN.value
     return None
 
@@ -391,6 +391,10 @@ def resolve_loras(
                 path = directory() / f"{sha}.safetensors"
             else:
                 raise gr.Error(f"Pesos ausentes em disco para '{key}'. Reenvie o arquivo na Biblioteca.")
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            detected = _detect_video_lora_family(f.keys(), f.metadata() or {})
+        if detected in ("Wan 2.2", "MiniMax H3") and detected != get_model_spec(model_key).family.value:
+            raise gr.Error(f"LoRA {key} identificada como {detected}. Confira o modelo selecionado.")
         validate_wan_width(path, model_key)
         result.append((str(path), float(weight), key))
 
